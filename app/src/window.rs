@@ -93,10 +93,6 @@ pub struct Window {
     open: RefCell<Option<OpenNote>>,
     /// Set while the editor's text is replaced by the app, so that isn't taken for typing.
     loading: Cell<bool>,
-    /// The pictures shown in the Markdown editor, with their full size, and the editor width they
-    /// were last fitted to.
-    editor_pictures: RefCell<Vec<(gtk::Picture, i32, i32)>>,
-    editor_width: Cell<i32>,
     save_pending: RefCell<Option<glib::SourceId>>,
     /// Set while lists are rebuilt, so the selection changes that causes are ignored.
     rebuilding: Cell<bool>,
@@ -344,8 +340,6 @@ impl Window {
             watcher: RefCell::default(),
             open: RefCell::default(),
             loading: Cell::new(false),
-            editor_pictures: RefCell::default(),
-            editor_width: Cell::new(0),
             save_pending: RefCell::default(),
             rebuilding: Cell::new(false),
             prefer_source: Cell::new(false),
@@ -428,16 +422,6 @@ impl Window {
             if let Some(index) = row.widget_name().as_str().strip_prefix("block-").and_then(|i| i.parse().ok()) {
                 w.scroll_to_block(index);
             }
-        });
-
-        // The pictures in the editor follow its width; a text view has no signal for that.
-        let w = Rc::downgrade(self);
-        self.source_view.add_tick_callback(move |view, _| {
-            let Some(w) = w.upgrade() else { return glib::ControlFlow::Break };
-            if view.width() != w.editor_width.get() {
-                w.fit_editor_pictures();
-            }
-            glib::ControlFlow::Continue
         });
 
         let buffers = self.source_buffer.clone();
@@ -1121,7 +1105,6 @@ impl Window {
         self.loading.set(true);
         self.source_buffer.begin_irreversible_action();
         self.source_buffer.set_text(text);
-        self.add_editor_pictures(text);
         self.source_buffer.end_irreversible_action();
         self.loading.set(false);
         let start = self.source_buffer.start_iter();
@@ -1132,48 +1115,6 @@ impl Window {
             let a = self.source_buffer.iter_at_offset(2);
             let b = self.source_buffer.iter_at_offset(2 + note_text::NEW_NOTE_TITLE.chars().count() as i32);
             self.source_buffer.select_range(&a, &b);
-        }
-    }
-
-    /// Shows the pictures of the note in the Markdown editor, each at the end of the block that
-    /// links it. They are child anchors, which `buffer_text` leaves out, so they never reach the
-    /// file. Pictures linked by text typed later show the next time the note is loaded.
-    fn add_editor_pictures(&self, text: &str) {
-        self.editor_pictures.borrow_mut().clear();
-        let Some(store) = self.store.borrow().clone() else { return };
-        let Some(path) = self.open.borrow().as_ref().map(|o| o.path.clone()) else { return };
-        let mut line = 0;
-        for block in md::parse(text) {
-            let last = line + block.source.matches('\n').count();
-            line += block.line_count();
-            let textures: Vec<_> =
-                blocks::image_sources(&block).iter().filter_map(|src| blocks::texture(&store, &path, src)).collect();
-            let Some(mut iter) = self.source_buffer.iter_at_line(last as i32) else { continue };
-            if !iter.ends_line() {
-                iter.forward_to_line_end();
-            }
-            for texture in textures {
-                let anchor = self.source_buffer.create_child_anchor(&mut iter);
-                let picture = gtk::Picture::for_paintable(&texture);
-                picture.set_can_shrink(true);
-                picture.set_content_fit(gtk::ContentFit::Contain);
-                self.source_view.add_child_at_anchor(&picture, &anchor);
-                self.editor_pictures.borrow_mut().push((picture, texture.width(), texture.height()));
-            }
-        }
-        self.fit_editor_pictures();
-    }
-
-    /// Sizes the editor's pictures to the editor's width, never larger than they are. A picture
-    /// as wide as the text gets a line of its own.
-    fn fit_editor_pictures(&self) {
-        let width = self.source_view.width();
-        self.editor_width.set(width);
-        let room = width - self.source_view.left_margin() - self.source_view.right_margin() - 8;
-        let room = if room > 50 { room } else { 600 };
-        for (picture, w, h) in self.editor_pictures.borrow().iter() {
-            let fit = (*w).min(room).max(1);
-            picture.set_size_request(fit, (fit as i64 * *h as i64 / (*w).max(1) as i64) as i32);
         }
     }
 

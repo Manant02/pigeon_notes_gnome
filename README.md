@@ -12,7 +12,7 @@ a native GNOME app (GTK 4, libadwaita) for the same Markdown notes, laid out the
 - **Rendered Markdown**: headings, lists, task lists (the checkboxes can be ticked), tables, code
   with syntax highlighting, quotes and GitHub alerts, pictures from `Name.assets/`, links (web
   links, relative links to other notes and `[[wiki links]]`) and a table of contents.
-- **Editing** in a Markdown editor (Ctrl+E) with autosave; pictures show under the lines that link them. New notes (Ctrl+N) start as `# New
+- **Editing** in a Markdown editor (Ctrl+E) with autosave. New notes (Ctrl+N) start as `# New
   Note` with the title selected; when a note is closed its file name follows its title, exactly as
   on the phone, and a new note closed unchanged is dropped again.
 - **Never loses text.** Saves go to a temporary file that is then renamed over the note. If a note
