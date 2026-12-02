@@ -206,6 +206,21 @@ fn marker_label(text: &str) -> gtk::Label {
     l
 }
 
+/// The picture a link in the note at `note_path` points to, if it's a file that can be loaded.
+pub fn texture(store: &Store, note_path: &str, src: &str) -> Option<gtk::gdk::Texture> {
+    let path = store.resolve_link(note_path, src).filter(|p| p.is_file())?;
+    gtk::gdk::Texture::from_filename(path).ok()
+}
+
+/// The links of the pictures a block shows: a picture block, or the pictures in a paragraph.
+pub fn image_sources(block: &Block) -> Vec<String> {
+    match render::render(block) {
+        Rendered::Image { src, .. } => vec![src],
+        Rendered::Paragraph(spans) => spans.into_iter().filter_map(|s| s.image).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn image(alt: &str, src: &str, ctx: &Context) -> gtk::Widget {
     match ctx.store.resolve_link(&ctx.note_path, src).filter(|p| p.is_file()) {
         Some(path) => {
