@@ -42,11 +42,24 @@ Needs the GTK 4 (≥ 4.14), libadwaita (≥ 1.5) and GtkSourceView 5 development
   against a made-up notes folder (point `XDG_CONFIG_HOME` at a settings.json with `notes_dir`, or
   `HOME` at a folder with `Nextcloud/Notes`), driven with `xdotool` and captured with `import
   -window root`. GTK's Broadway backend gives wrong column widths; use Xvfb.
-- Flathub is not reachable from the sandbox, so the Flatpak is only built in CI.
-- Work on a branch and open a PR. Every push runs the tests in GitHub Actions
-  ([.github/workflows/build.yml](.github/workflows/build.yml)) and builds the Flatpak. Merging into
-  `main` publishes it as a GitHub Release (`build-<n>`); every push to another branch publishes a
-  test build as a pre-release (`test-<branch>`).
+- Testing an update: `PIGEON_BUILD=<n> scripts/package.sh` makes archives with any build number;
+  serve them and a releases JSON with `python3 -m http.server`, point `PIGEON_RELEASES_URL` (app
+  and install.sh) at it, and set `HOME` so the app runs from `$HOME/.local/bin`. Set `NO_PROXY`
+  for 127.0.0.1 in the cloud sandbox.
+
+## Releases and updates
+
+- **Commit straight to `main` and push; no branches, no pull requests** (the owner's choice: they
+  don't want to merge by hand). So run the tests, Clippy and rustfmt before every push, and try
+  the change in the running app when it touches the UI.
+- Every push to `main` builds the app in an `ubuntu:26.04` container (the owner's laptop runs
+  Ubuntu 26.04) and publishes a release `build-<n>`, n = `git rev-list --count HEAD`, with the
+  archive `pigeon-notes-0.1.<n>-x86_64.tar.gz`. The installed app updates itself from those
+  releases within three hours or on its next start, so a push reaches the owner without anything
+  else to do. Never rewrite `main`'s history: the build number must only grow.
+- The updater relies on the release tags (`build-<n>`), the archive name and layout
+  (`pigeon-notes/bin`, `pigeon-notes/share`), GitHub's asset digests and the repo being public.
+  Keep these when changing `build.yml` or `scripts/package.sh`.
 
 ## Conventions
 

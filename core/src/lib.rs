@@ -10,3 +10,4 @@ pub mod markdown;
 pub mod note_text;
 pub mod paths;
 pub mod store;
+pub mod update;

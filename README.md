@@ -30,21 +30,33 @@ a native GNOME app (GTK 4, libadwaita) for the same Markdown notes, laid out the
 
 ## Install
 
-Each push to `main` publishes a Flatpak bundle on the repo's Releases page. It needs Flathub for
-the GNOME runtime:
+Once, in a terminal:
 
 ```bash
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user pigeon-notes-0.1.<n>.flatpak
-flatpak run ch.antoinette.PigeonNotes
+wget -qO- https://raw.githubusercontent.com/Manant02/pigeon_notes_gnome/main/install.sh | bash
 ```
 
+This puts the app in `~/.local/bin` and adds it to the app grid; no root needed. Built on Ubuntu
+26.04 for its GTK 4 and libadwaita.
+
 On first start the app uses `~/Nextcloud/Notes` if it exists, otherwise it asks for the folder
-(main menu → Choose Notes Folder…). The choice is kept in `~/.config/pigeon-notes/settings.json`
-(inside the Flatpak: `~/.var/app/ch.antoinette.PigeonNotes/config/pigeon-notes/settings.json`).
+(main menu → Choose Notes Folder…). The choice is kept in `~/.config/pigeon-notes/settings.json`.
 
 Keyboard: Ctrl+N new note, Ctrl+E edit Markdown / show rendered, Ctrl+F search, Ctrl+T contents,
 Ctrl+W close, Ctrl+Q quit.
+
+To remove it: `rm ~/.local/bin/pigeon-notes ~/.local/share/applications/ch.antoinette.PigeonNotes.desktop
+~/.local/share/icons/hicolor/scalable/apps/ch.antoinette.PigeonNotes.svg
+~/.local/share/metainfo/ch.antoinette.PigeonNotes.metainfo.xml` (and `~/.config/pigeon-notes`).
+
+## Updates
+
+Every push to `main` builds the app on Ubuntu 26.04 in GitHub Actions
+([build.yml](.github/workflows/build.yml)) and publishes it as a release `build-<n>` (n = the
+number of commits, the app's version is `0.1.<n>`). The installed app looks for a newer release
+shortly after it starts and every three hours, downloads it, checks it against GitHub's SHA-256,
+and replaces itself; a banner then offers **Restart**. Main menu → Check for Updates looks right
+away. Only a copy installed in `~/.local` updates itself; one started from a build folder doesn't.
 
 ## Building
 
@@ -56,7 +68,7 @@ sudo apt install libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev   # Debian
 sudo dnf install gtk4-devel libadwaita-devel gtksourceview5-devel       # Fedora
 cargo run -p pigeon-notes      # build and start the app
 cargo test --workspace         # unit tests
-flatpak-builder --user --install --force-clean flatpak-build ch.antoinette.PigeonNotes.json
+scripts/package.sh             # the release archive, as CI publishes it
 ```
 
 ## Code layout
@@ -68,12 +80,16 @@ core/   pigeon-core: no GTK, unit-tested
   src/library.rs        reading the folder: notes, folders, the three tiers
   src/folder_tree.rs    a page folder as a tree, search, breadcrumbs
   src/store.rs          saving, creating, renaming, moving and deleting notes with their assets
+  src/update.rs         choosing and installing a newer build
   src/markdown/         whole-line blocks (port of BlockParser), rendering model, contents
 app/    pigeon-notes: the GTK app
   src/window.rs         the window: tiers, note list, the open note, file watching, saving
   src/blocks.rs         a note's blocks as widgets
   src/markup.rs         styled text as Pango markup
+  src/update.rs         checking for, downloading and restarting into updates
 data/   desktop file, icon, metainfo
+install.sh              first install (later ones are done by the app)
+scripts/package.sh      builds the release archive
 ```
 
 The logic that decides file names and what happens to assets is ported from the Android app,

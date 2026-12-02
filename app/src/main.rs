@@ -4,6 +4,7 @@
 mod blocks;
 mod markup;
 mod settings;
+mod update;
 mod window;
 
 use adw::prelude::*;
@@ -66,7 +67,7 @@ fn main() -> gtk::glib::ExitCode {
             let dialog = adw::AboutDialog::builder()
                 .application_name("Pigeon Notes")
                 .application_icon(APP_ID)
-                .version(env!("CARGO_PKG_VERSION"))
+                .version(update::version())
                 .comments("Markdown notes in a Nextcloud-synced folder")
                 .license_type(gtk::License::Custom)
                 .build();
@@ -84,5 +85,13 @@ fn main() -> gtk::glib::ExitCode {
         // The window keeps itself alive through its signal handlers.
         std::mem::forget(win);
     });
-    app.run()
+    let code = app.run();
+    // After an update: replace this process with the new build. By now the app has released its
+    // D-Bus name, so the new one starts as the primary instance instead of handing over to us.
+    if let Some(binary) = update::take_restart() {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&binary).exec();
+        eprintln!("couldn't restart into {}: {err}", binary.display());
+    }
+    code
 }

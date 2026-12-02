@@ -4,6 +4,7 @@
 
 use crate::blocks::{self, Context};
 use crate::settings::Settings;
+use crate::update;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use pigeon_core::folder_tree::{self, TreeItem};
@@ -95,6 +96,18 @@ pub struct Window {
     save_pending: RefCell<Option<glib::SourceId>>,
     /// Set while lists are rebuilt, so the selection changes that causes are ignored.
     rebuilding: Cell<bool>,
+    /// Whether notes open in the Markdown editor: the reader's last choice. New notes always do.
+    prefer_source: Cell<bool>,
+    /// Set while the app itself flips the editor toggle.
+    switching: Cell<bool>,
+    /// Says when a newer build has been installed and offers to restart into it.
+    banner: adw::Banner,
+    /// The newest build installed so far: this one, or one installed by an update while running.
+    installed_build: Cell<u32>,
+    /// Set while an update is checked for or installed, so two never run at once.
+    updating: Cell<bool>,
+    /// The binary of an update installed while running.
+    restart_into: RefCell<Option<PathBuf>>,
 }
 
 impl Window {
@@ -106,6 +119,7 @@ impl Window {
         let menu = gio::Menu::new();
         menu.append(Some("New Note"), Some("win.new-note"));
         menu.append(Some("Choose Notes Folder…"), Some("win.choose-folder"));
+        menu.append(Some("Check for Updates"), Some("win.check-updates"));
         menu.append(Some("About Pigeon Notes"), Some("app.about"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
@@ -266,8 +280,13 @@ impl Window {
         let main_stack = gtk::Stack::new();
         main_stack.add_named(&welcome_view, Some("welcome"));
         main_stack.add_named(&outer, Some("notes"));
+        let banner = adw::Banner::new("");
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&banner);
+        content.append(&main_stack);
+        main_stack.set_vexpand(true);
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&main_stack));
+        toasts.set_child(Some(&content));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -323,6 +342,12 @@ impl Window {
             loading: Cell::new(false),
             save_pending: RefCell::default(),
             rebuilding: Cell::new(false),
+            prefer_source: Cell::new(false),
+            switching: Cell::new(false),
+            banner,
+            installed_build: Cell::new(update::build()),
+            updating: Cell::new(false),
+            restart_into: RefCell::default(),
         });
         win.connect_signals();
         win.add_actions();
@@ -332,6 +357,7 @@ impl Window {
         if let Some(dir) = settings.notes_dir.filter(|d| d.is_dir()).or_else(Settings::guess_notes_dir) {
             win.set_notes_dir(dir);
         }
+        win.start_update_checks();
         win
     }
 
@@ -374,7 +400,14 @@ impl Window {
         });
 
         let w = self.clone();
-        self.source_toggle.connect_toggled(move |t| w.set_source_mode(t.is_active()));
+        self.source_toggle.connect_toggled(move |t| {
+            if !w.switching.get() {
+                w.prefer_source.set(t.is_active());
+            }
+            w.set_source_mode(t.is_active());
+        });
+        let w = self.clone();
+        self.banner.connect_button_clicked(move |_| w.restart());
 
         let w = self.clone();
         self.source_buffer.connect_changed(move |_| {
@@ -450,6 +483,7 @@ impl Window {
                 }
             }),
         );
+        action("check-updates", Box::new(|w| w.check_for_update(true)));
         action(
             "toc",
             Box::new(|w| {
@@ -803,8 +837,11 @@ impl Window {
         self.set_buffer_text(&text);
         self.show_note_widgets(true);
         self.update_note_title(path, &text);
-        if fresh || self.source_toggle.is_active() {
-            self.source_toggle.set_active(true);
+        let source = fresh || self.prefer_source.get();
+        self.switching.set(true);
+        self.source_toggle.set_active(source);
+        self.switching.set(false);
+        if source {
             self.set_source_mode(true);
         } else {
             self.render_note(&text, false);
@@ -1213,6 +1250,82 @@ impl Window {
             w.refresh();
         });
         dialog.present(Some(&self.window));
+    }
+
+    // ---- Updates ------------------------------------------------------------------------------
+
+    /// Looks for a newer build shortly after the start and then every few hours, and installs it.
+    fn start_update_checks(self: &Rc<Self>) {
+        if update::prefix().is_none() {
+            return; // not installed under ~/.local: a developer's build, never replaced
+        }
+        let w = Rc::downgrade(self);
+        glib::timeout_add_seconds_local_once(5, move || {
+            if let Some(w) = w.upgrade() {
+                w.check_for_update(false);
+            }
+        });
+        let w = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(3 * 60 * 60, move || match w.upgrade() {
+            Some(w) => {
+                w.check_for_update(false);
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+    }
+
+    /// Checks for a newer build and installs it in the background; the banner then offers to
+    /// restart. `manual`: asked for from the menu, so say what happened even when nothing did.
+    fn check_for_update(self: &Rc<Self>, manual: bool) {
+        let Some(prefix) = update::prefix() else {
+            if manual {
+                self.toast("This copy isn't installed in ~/.local, so it doesn't update itself");
+            }
+            return;
+        };
+        if self.updating.replace(true) {
+            return;
+        }
+        let current = self.installed_build.get();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let result = update::check(current).and_then(|found| match found {
+                Some(u) => update::download_and_install(&u, &prefix).map(|bin| Some((u, bin))),
+                None => Ok(None),
+            });
+            let _ = tx.send_blocking(result);
+        });
+        let w = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let Ok(result) = rx.recv().await else { return };
+            let Some(w) = w.upgrade() else { return };
+            w.updating.set(false);
+            match result {
+                Ok(Some((u, bin))) => {
+                    w.installed_build.set(u.build);
+                    *w.restart_into.borrow_mut() = Some(bin);
+                    w.banner.set_title(&format!("Pigeon Notes {} is installed", u.version));
+                    w.banner.set_button_label(Some("Restart"));
+                    w.banner.set_revealed(true);
+                }
+                Ok(None) if manual => {
+                    w.toast(&format!("Pigeon Notes {} is the newest version", update::version_of(current)))
+                }
+                Ok(None) => {}
+                // Offline or GitHub unreachable: only worth mentioning when asked.
+                Err(e) if manual => w.toast(&format!("Couldn't update: {e}")),
+                Err(e) => eprintln!("update: {e}"),
+            }
+        });
+    }
+
+    /// Closes the window (saving the open note) and starts the newly installed build.
+    fn restart(self: &Rc<Self>) {
+        if let Some(bin) = self.restart_into.borrow().clone() {
+            update::restart_into(bin);
+        }
+        self.window.close();
     }
 
     fn toast(&self, text: &str) {
