@@ -1,0 +1,103 @@
+# Every push runs the tests. Every push to main also builds a Flatpak bundle and publishes it as
+# a GitHub Release (build-<n>); every push to another branch publishes a test build as a
+# pre-release (test-<branch>), which is removed when the branch is deleted.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+  delete:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GTK, libadwaita and GtkSourceView
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Unit tests
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  flatpak:
+    needs: test
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-50
+      options: --privileged
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      count: ${{ steps.version.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Version
+        id: version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          count=$(git rev-list --count HEAD)
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "version=0.1.$count" >> "$GITHUB_OUTPUT"
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: pigeon-notes-${{ steps.version.outputs.version }}.flatpak
+          manifest-path: ch.antoinette.PigeonNotes.json
+          cache-key: flatpak-builder-${{ hashFiles('Cargo.lock', 'ch.antoinette.PigeonNotes.json') }}
+          upload-artifact: true
+
+  release:
+    needs: flatpak
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.flatpak.outputs.version }}
+      COUNT: ${{ needs.flatpak.outputs.count }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pigeon-notes-${{ needs.flatpak.outputs.version }}.flatpak-x86_64
+      - name: Publish release (main)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          gh release create "build-$COUNT" "pigeon-notes-$VERSION.flatpak" \
+            --target "$GITHUB_SHA" --title "Build $COUNT ($VERSION)" \
+            --notes "Install with: flatpak install --user pigeon-notes-$VERSION.flatpak"
+      - name: Publish test build (other branches)
+        if: github.ref != 'refs/heads/main'
+        run: |
+          branch="${GITHUB_REF_NAME//\//-}"
+          gh release delete "test-$branch" --yes --cleanup-tag || true
+          gh release create "test-$branch" "pigeon-notes-$VERSION.flatpak" \
+            --target "$GITHUB_SHA" --prerelease --title "Test: $GITHUB_REF_NAME ($VERSION)" \
+            --notes "Test build of branch $GITHUB_REF_NAME at $GITHUB_SHA."
+
+  cleanup:
+    if: github.event_name == 'delete' && github.event.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.ref }}
+    steps:
+      - name: Remove the branch's test build
+        run: |
+          branch="$BRANCH"
+          gh release delete "test-${branch//\//-}" --yes --cleanup-tag || true

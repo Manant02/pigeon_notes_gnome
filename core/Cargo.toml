@@ -1,0 +1,10 @@
+[package]
+name = "pigeon-core"
+version = "0.1.0"
+edition = "2024"
+description = "The Android-free, GTK-free logic of Pigeon Notes: folder conventions, titles, Markdown blocks"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"

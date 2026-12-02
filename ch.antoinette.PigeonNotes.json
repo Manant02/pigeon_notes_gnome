@@ -1,0 +1,39 @@
+{
+  "id": "ch.antoinette.PigeonNotes",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "50",
+  "sdk": "org.gnome.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "pigeon-notes",
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--filesystem=home"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "build-args": ["--share=network"],
+    "env": {
+      "CARGO_HOME": "/run/build/pigeon-notes/cargo",
+      "CARGO_TERM_COLOR": "always"
+    }
+  },
+  "modules": [
+    {
+      "name": "pigeon-notes",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --release --locked -p pigeon-notes",
+        "install -Dm755 target/release/pigeon-notes /app/bin/pigeon-notes",
+        "install -Dm644 data/ch.antoinette.PigeonNotes.desktop /app/share/applications/ch.antoinette.PigeonNotes.desktop",
+        "install -Dm644 data/ch.antoinette.PigeonNotes.metainfo.xml /app/share/metainfo/ch.antoinette.PigeonNotes.metainfo.xml",
+        "install -Dm644 data/ch.antoinette.PigeonNotes.svg /app/share/icons/hicolor/scalable/apps/ch.antoinette.PigeonNotes.svg"
+      ],
+      "sources": [
+        { "type": "dir", "path": ".", "skip": ["target", ".flatpak-builder", "flatpak-build"] }
+      ]
+    }
+  ]
+}

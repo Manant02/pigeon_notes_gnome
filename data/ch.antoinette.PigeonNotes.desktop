@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Pigeon Notes
+Comment=Markdown notes in your Nextcloud folder
+Exec=pigeon-notes
+Icon=ch.antoinette.PigeonNotes
+Terminal=false
+Type=Application
+Categories=Office;Utility;TextEditor;
+Keywords=notes;markdown;nextcloud;
+StartupNotify=true

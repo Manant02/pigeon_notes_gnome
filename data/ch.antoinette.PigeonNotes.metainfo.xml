@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>ch.antoinette.PigeonNotes</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Pigeon Notes</name>
+  <summary>Markdown notes in your Nextcloud folder</summary>
+  <description>
+    <p>The desktop companion of the Pigeon Notes Android app: quick notes, pages and tagged notes
+    in the Markdown folder that the Nextcloud desktop client keeps in sync.</p>
+  </description>
+  <launchable type="desktop-id">ch.antoinette.PigeonNotes.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+</component>
