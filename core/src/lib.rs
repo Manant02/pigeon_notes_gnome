@@ -4,6 +4,7 @@
 //!
 //! Paths are always relative to the notes folder and use `/`, like on the server (`Pages/Recipes/Pasta.md`).
 
+pub mod editor;
 pub mod folder_tree;
 pub mod library;
 pub mod markdown;

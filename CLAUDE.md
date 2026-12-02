@@ -18,8 +18,11 @@ the features and the code layout. Read it first.
   created there), dot-files and dot-folders skipped. The Rust code in `core/` is a port of the
   Kotlin code (`NoteText`, `NotesRepository`, `BlockParser`, `FolderTree`) with its tests; when
   changing a rule, check the Android app does the same, and suggest the change there too.
-- The editor will be the **block-hybrid editor** of the Android app (rendered blocks, one block
-  edited as raw Markdown). Until then there is a rendered view and a Markdown source editor.
+- The editor is the **block-hybrid editor** of the Android app (rendered blocks, one block edited
+  as raw Markdown), plus a whole-note Markdown editor (Ctrl+E). What Enter, Backspace and undo do
+  is decided by `core/src/editor.rs`, a port of the Android `DocumentModel`/`EnterKey` with their
+  tests (and the random editing sessions of `EditorFuzzTest`); keep both apps' editing rules the
+  same, and add tests there when changing them.
 - The owner's notes are real data. Changes must never lose content: on doubt, keep both versions
   (a `Name (conflict yyyy-MM-dd HH-mm).md` copy). Deleting goes to the desktop's trash.
 
@@ -41,7 +44,9 @@ Needs the GTK 4 (≥ 4.14), libadwaita (≥ 1.5) and GtkSourceView 5 development
 - The app can be run headless on Xvfb (`Xvfb :7 &`, then `DISPLAY=:7 GDK_BACKEND=x11 cargo run`)
   against a made-up notes folder (point `XDG_CONFIG_HOME` at a settings.json with `notes_dir`, or
   `HOME` at a folder with `Nextcloud/Notes`), driven with `xdotool` and captured with `import
-  -window root`. GTK's Broadway backend gives wrong column widths; use Xvfb.
+  -window root`. GTK's Broadway backend gives wrong column widths; use Xvfb. Text views (code
+  blocks, the field of the block being edited) need `blocks::measure_when_shown`, or they show
+  zero high until something else moves them.
 - Testing an update: `PIGEON_BUILD=<n> scripts/package.sh` makes archives with any build number;
   serve them and a releases JSON with `python3 -m http.server`, point `PIGEON_RELEASES_URL` (app
   and install.sh) at it, and set `HOME` so the app runs from `$HOME/.local/bin`. Set `NO_PROXY`

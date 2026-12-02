@@ -39,11 +39,22 @@ pub struct Block {
     /// next line follows directly (a heading right above its text). It belongs to the block, so it
     /// is not shown as an empty line of its own.
     pub separator: Option<String>,
+    /// Which block of the open note this is, so the editor can keep its widget while other blocks
+    /// change (see `editor::Document`). 0 (none) from the parser.
+    pub id: u64,
 }
 
 impl Block {
     pub fn new(kind: BlockKind, source: impl Into<String>) -> Self {
-        Block { kind, source: source.into(), level: 0, separator: None }
+        Block { kind, source: source.into(), level: 0, separator: None, id: 0 }
+    }
+
+    /// The same block, whatever its id.
+    pub fn same_as(&self, other: &Block) -> bool {
+        self.kind == other.kind
+            && self.source == other.source
+            && self.level == other.level
+            && self.separator == other.separator
     }
 
     /// How many lines of the note the block takes up, its separator included.
@@ -88,6 +99,7 @@ pub fn parse(doc: &str) -> Vec<Block> {
                     source: lines[range.first..=range.last].join("\n"),
                     level: range.level,
                     separator,
+                    id: 0,
                 });
                 i = next;
                 r += 1;

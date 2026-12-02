@@ -12,9 +12,16 @@ a native GNOME app (GTK 4, libadwaita) for the same Markdown notes, laid out the
 - **Rendered Markdown**: headings, lists, task lists (the checkboxes can be ticked), tables, code
   with syntax highlighting, quotes and GitHub alerts, pictures from `Name.assets/`, links (web
   links, relative links to other notes and `[[wiki links]]`) and a table of contents.
-- **Editing** in a Markdown editor (Ctrl+E) with autosave. New notes (Ctrl+N) start as `# New
-  Note` with the title selected; when a note is closed its file name follows its title, exactly as
-  on the phone, and a new note closed unchanged is dropped again.
+- **Block-hybrid editor**, like the phone's: the note stays rendered, and the block you click turns
+  into its Markdown for editing, with the cursor where you clicked. Enter splits a paragraph,
+  continues a list or quote (and leaves it on an empty item), and gets out of a code block after
+  its closing fence; Backspace at the start of a block joins it to the one above; Up and Down move
+  between blocks; Escape stops editing; Ctrl+Z and Ctrl+Shift+Z undo and redo across blocks. Only
+  the block you edit changes, so notes stay as written. Ctrl+E switches to a plain Markdown editor
+  for the whole note and back. Everything is saved as you type.
+- **New notes** (Ctrl+N) start as `# New Note` with the title selected; when a note is closed its
+  file name follows its title, exactly as on the phone, and a new note closed unchanged is dropped
+  again.
 - **Never loses text.** Saves go to a temporary file that is then renamed over the note. If a note
   changes on disk while it is being edited (the Nextcloud client brought a newer version), the
   newer version stays and the text being edited is saved as a `Name (conflict …).md` copy next to
@@ -22,8 +29,8 @@ a native GNOME app (GTK 4, libadwaita) for the same Markdown notes, laid out the
 
 ## Planned
 
-- The block-hybrid editor of the Android app: the note stays rendered and only the block being
-  edited turns into Markdown. The core already has the block parser it needs.
+- In the block being edited, hiding the Markdown syntax around the cursor like the phone does (its
+  `InlineStyler`); for now the whole block shows as Markdown, highlighted.
 - Typeset LaTeX (`$…$`, `$$…$$`); the formulas are shown as written for now.
 - Moving notes between tiers (tagging), page folders and tags management, pasting pictures.
 - Optionally syncing with Nextcloud directly (WebDAV), for computers without the desktop client.
@@ -42,8 +49,8 @@ This puts the app in `~/.local/bin` and adds it to the app grid; no root needed.
 On first start the app uses `~/Nextcloud/Notes` if it exists, otherwise it asks for the folder
 (main menu → Choose Notes Folder…). The choice is kept in `~/.config/pigeon-notes/settings.json`.
 
-Keyboard: Ctrl+N new note, Ctrl+E edit Markdown / show rendered, Ctrl+F search, Ctrl+T contents,
-Ctrl+W close, Ctrl+Q quit.
+Keyboard: Ctrl+N new note, Ctrl+E whole-note Markdown editor / back, Ctrl+Z / Ctrl+Shift+Z undo /
+redo, Escape stop editing a block, Ctrl+F search, Ctrl+T contents, Ctrl+W close, Ctrl+Q quit.
 
 To remove it: `rm ~/.local/bin/pigeon-notes ~/.local/share/applications/ch.antoinette.PigeonNotes.desktop
 ~/.local/share/icons/hicolor/scalable/apps/ch.antoinette.PigeonNotes.svg
@@ -80,10 +87,12 @@ core/   pigeon-core: no GTK, unit-tested
   src/library.rs        reading the folder: notes, folders, the three tiers
   src/folder_tree.rs    a page folder as a tree, search, breadcrumbs
   src/store.rs          saving, creating, renaming, moving and deleting notes with their assets
+  src/editor.rs         the hybrid editor's document: Enter, Backspace, undo (port of DocumentModel)
   src/update.rs         choosing and installing a newer build
   src/markdown/         whole-line blocks (port of BlockParser), rendering model, contents
 app/    pigeon-notes: the GTK app
   src/window.rs         the window: tiers, note list, the open note, file watching, saving
+  src/editor.rs         the block-hybrid editor: rendered blocks, one edited as Markdown
   src/blocks.rs         a note's blocks as widgets
   src/picture.rs        a picture that fits the column
   src/markup.rs         styled text as Pango markup

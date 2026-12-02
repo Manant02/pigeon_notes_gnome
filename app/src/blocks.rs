@@ -1,5 +1,5 @@
-//! A note's blocks as GTK widgets, for reading. Each block becomes one widget, so the editor can
-//! later swap a single block for a raw Markdown field.
+//! A note's blocks as GTK widgets. Each block becomes one widget, so the hybrid editor
+//! (`editor.rs`) can swap a single block for a raw Markdown field.
 
 use crate::markup::{escape, markup};
 use gtk::prelude::*;
@@ -15,11 +15,12 @@ pub struct Context {
     pub note_path: String,
     /// A link was clicked: its target as written in the note.
     pub on_link: Rc<dyn Fn(&str)>,
-    /// A task's checkbox was toggled: the block's index and the task's offset in its source.
+    /// A task's checkbox was toggled: the block's id and the task's offset in its source.
     pub on_task: Rc<dyn Fn(usize, usize)>,
 }
 
-pub fn widget(block: &Block, index: usize, ctx: &Context) -> gtk::Widget {
+pub fn widget(block: &Block, ctx: &Context) -> gtk::Widget {
+    let index = block.id as usize;
     match render::render(block) {
         Rendered::Heading { level, spans } => {
             let l = text_label(&spans, ctx);
@@ -191,8 +192,7 @@ fn setup_label(l: &gtk::Label) {
     l.set_xalign(0.0);
     l.set_wrap(true);
     l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    l.set_selectable(true);
-    // A selectable label grabs focus and selects all its text when the note opens otherwise.
+    // Not selectable: a click on a block opens it for editing, where its text can be selected.
     l.set_focus_on_click(false);
     l.set_can_focus(false);
 }
@@ -251,7 +251,19 @@ fn code(text: &str, language: Option<&str>) -> gtk::Widget {
     view.set_left_margin(12);
     view.set_right_margin(12);
     view.add_css_class("code-block");
+    // A click on the code opens the block for editing, so the view itself must not take it.
+    view.set_can_target(false);
+    measure_when_shown(&view);
     view.upcast()
+}
+
+/// A text view measures its text lazily, after it is first asked for its size, and then nothing
+/// asks again: it stays zero high until something else moves it. Asks again once it is shown.
+pub fn measure_when_shown(view: &impl IsA<gtk::Widget>) {
+    view.connect_map(|v| {
+        let v = v.clone();
+        gtk::glib::idle_add_local_once(move || v.queue_resize());
+    });
 }
 
 /// The light or dark source scheme, following the desktop's style.

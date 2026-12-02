@@ -2,14 +2,15 @@
 //! open note on the right. The folder on disk is the truth: every change in it (from this app, the
 //! Nextcloud client or another editor) is picked up by a file watcher and shown.
 
-use crate::blocks::{self, Context};
+use crate::blocks;
+use crate::editor::Editor;
 use crate::settings::Settings;
 use crate::update;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use pigeon_core::folder_tree::{self, TreeItem};
 use pigeon_core::library::{Library, Note, Page};
-use pigeon_core::markdown::{blocks as md, render, toc};
+use pigeon_core::markdown::{blocks as md, toc};
 use pigeon_core::note_text;
 use pigeon_core::paths::{self, PAGES_DIR, TAGS_DIR};
 use pigeon_core::store::Store;
@@ -74,9 +75,8 @@ pub struct Window {
     note_page: adw::NavigationPage,
     note_title: adw::WindowTitle,
     note_stack: gtk::Stack,
-    rendered: gtk::Box,
-    rendered_scroll: gtk::ScrolledWindow,
-    block_widgets: RefCell<Vec<gtk::Widget>>,
+    /// The note, rendered block by block with one block edited as Markdown.
+    editor: Rc<Editor>,
     source_view: sourceview5::View,
     source_buffer: sourceview5::Buffer,
     source_toggle: gtk::ToggleButton,
@@ -202,15 +202,21 @@ impl Window {
         note_header.pack_end(&toc_button);
         note_header.pack_end(&source_toggle);
 
-        let rendered = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        rendered.add_css_class("note");
-        rendered.set_valign(gtk::Align::Start);
-        let clamp = adw::Clamp::builder().maximum_size(760).tightening_threshold(600).child(&rendered).build();
-        let rendered_scroll = gtk::ScrolledWindow::builder()
-            .child(&clamp)
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .build();
+        // The editor calls back into the window, which exists only once the editor does.
+        let back: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
+        let b = back.clone();
+        let on_link: Rc<dyn Fn(&str)> = Rc::new(move |uri: &str| {
+            if let Some(w) = b.borrow().upgrade() {
+                w.follow_link(uri);
+            }
+        });
+        let b = back.clone();
+        let on_changed: Rc<dyn Fn()> = Rc::new(move || {
+            if let Some(w) = b.borrow().upgrade() {
+                w.editor_changed();
+            }
+        });
+        let editor = Editor::new(on_link, on_changed);
 
         let source_buffer = sourceview5::Buffer::new(None);
         if let Some(md) = sourceview5::LanguageManager::default().language("markdown") {
@@ -239,7 +245,7 @@ impl Window {
             adw::StatusPage::builder().icon_name("x-office-document-symbolic").title("No Note Open").build();
         let note_stack = gtk::Stack::new();
         note_stack.add_named(&placeholder, Some("none"));
-        note_stack.add_named(&rendered_scroll, Some("rendered"));
+        note_stack.add_named(&editor.widget, Some("rendered"));
         note_stack.add_named(&source_scroll, Some("source"));
         let note_view = adw::ToolbarView::new();
         note_view.add_top_bar(&note_header);
@@ -323,9 +329,7 @@ impl Window {
             note_page,
             note_title,
             note_stack,
-            rendered,
-            rendered_scroll,
-            block_widgets: RefCell::default(),
+            editor,
             source_view,
             source_buffer,
             source_toggle,
@@ -349,6 +353,7 @@ impl Window {
             updating: Cell::new(false),
             restart_into: RefCell::default(),
         });
+        *back.borrow_mut() = Rc::downgrade(&win);
         win.connect_signals();
         win.add_actions();
         win.show_note_widgets(false);
@@ -401,10 +406,12 @@ impl Window {
 
         let w = self.clone();
         self.source_toggle.connect_toggled(move |t| {
+            // When the app flips the toggle (opening a note), it shows the right editor itself:
+            // switching here would take the text of the editor that isn't loaded yet.
             if !w.switching.get() {
                 w.prefer_source.set(t.is_active());
+                w.set_source_mode(t.is_active());
             }
-            w.set_source_mode(t.is_active());
         });
         let w = self.clone();
         self.banner.connect_button_clicked(move |_| w.restart());
@@ -484,6 +491,9 @@ impl Window {
             }),
         );
         action("check-updates", Box::new(|w| w.check_for_update(true)));
+        // Undo and redo of the hybrid editor; the Markdown source editor has its own.
+        action("undo", Box::new(|w| w.editor.undo()));
+        action("redo", Box::new(|w| w.editor.redo()));
         action(
             "toc",
             Box::new(|w| {
@@ -834,17 +844,24 @@ impl Window {
             }
         };
         *self.open.borrow_mut() = Some(OpenNote { path: path.to_string(), disk: text.clone(), fresh });
-        self.set_buffer_text(&text);
+        self.editor.load(store, path, &text);
+        self.rebuild_toc();
         self.show_note_widgets(true);
         self.update_note_title(path, &text);
-        let source = fresh || self.prefer_source.get();
+        let source = self.prefer_source.get();
         self.switching.set(true);
         self.source_toggle.set_active(source);
         self.switching.set(false);
         if source {
-            self.set_source_mode(true);
+            self.set_buffer_text(&text);
+            self.note_stack.set_visible_child_name("source");
+            self.source_view.grab_focus();
         } else {
-            self.render_note(&text, false);
+            self.note_stack.set_visible_child_name("rendered");
+        }
+        // A new note opens with its title selected, so typing names it.
+        if fresh && !source {
+            self.editor.select_title();
         }
         self.select_open_in_list();
         self.inner.set_show_content(true);
@@ -853,6 +870,10 @@ impl Window {
     /// Saves what is pending and gives the note the name its title asks for. A new note closed
     /// without any change is dropped again.
     fn close_note(self: &Rc<Self>) {
+        if self.open.borrow().is_some() && !self.source_toggle.is_active() {
+            // Leaving the block being edited can still change it (a code fence left open is closed).
+            self.editor.finish();
+        }
         self.save_now();
         let Some(open) = self.open.borrow_mut().take() else { return };
         let Some(store) = self.store.borrow().clone() else { return };
@@ -869,6 +890,7 @@ impl Window {
         self.loading.set(true);
         self.source_buffer.set_text("");
         self.loading.set(false);
+        self.editor.clear();
         self.list.unselect_all();
     }
 
@@ -892,54 +914,18 @@ impl Window {
         self.note_page.set_title(&title);
     }
 
-    /// Shows the note rendered. `keep_scroll`: stay where the reader was (after a change).
-    fn render_note(self: &Rc<Self>, text: &str, keep_scroll: bool) {
-        let Some(store) = self.store.borrow().clone() else { return };
-        let Some(path) = self.open.borrow().as_ref().map(|o| o.path.clone()) else { return };
-        let scroll = self.rendered_scroll.vadjustment().value();
-        while let Some(child) = self.rendered.first_child() {
-            self.rendered.remove(&child);
-        }
-        let w = Rc::downgrade(self);
-        let on_link: Rc<dyn Fn(&str)> = Rc::new(move |uri: &str| {
-            if let Some(w) = w.upgrade() {
-                w.follow_link(uri);
-            }
-        });
-        let w = Rc::downgrade(self);
-        let on_task: Rc<dyn Fn(usize, usize)> = Rc::new(move |block, offset| {
-            let w = w.clone();
-            // The checkbox that called this is replaced while re-rendering: do it afterwards.
-            glib::idle_add_local_once(move || {
-                if let Some(w) = w.upgrade() {
-                    w.toggle_task(block, offset);
-                }
-            });
-        });
-        let ctx = Context { store, note_path: path, on_link, on_task };
-        let parsed = md::parse(text);
-        let mut widgets = Vec::new();
-        for (i, block) in parsed.iter().enumerate() {
-            let widget = blocks::widget(block, i, &ctx);
-            self.rendered.append(&widget);
-            widgets.push(widget);
-        }
-        *self.block_widgets.borrow_mut() = widgets;
-        self.rebuild_toc(&parsed);
-        self.note_stack.set_visible_child_name("rendered");
-        let adj = self.rendered_scroll.vadjustment();
-        if keep_scroll {
-            glib::idle_add_local_once(move || adj.set_value(scroll));
-        } else {
-            adj.set_value(0.0);
-        }
+    /// After every change in the hybrid editor: save it, and keep the contents up to date.
+    fn editor_changed(self: &Rc<Self>) {
+        self.schedule_save();
+        self.rebuild_toc();
     }
 
-    fn rebuild_toc(&self, parsed: &[md::Block]) {
+    fn rebuild_toc(&self) {
+        let parsed = if self.source_toggle.is_active() { md::parse(&self.buffer_text()) } else { self.editor.blocks() };
         while let Some(child) = self.toc_list.first_child() {
             self.toc_list.remove(&child);
         }
-        let entries = toc::of(parsed);
+        let entries = toc::of(&parsed);
         if entries.is_empty() {
             let l = gtk::Label::new(Some("No headings"));
             l.add_css_class("dim-label");
@@ -973,11 +959,7 @@ impl Window {
             }
             return;
         }
-        let widgets = self.block_widgets.borrow();
-        let Some(widget) = widgets.get(index) else { return };
-        if let Some(point) = widget.compute_point(&self.rendered, &gtk::graphene::Point::new(0.0, 0.0)) {
-            self.rendered_scroll.vadjustment().set_value((point.y() as f64 - 12.0).max(0.0));
-        }
+        self.editor.scroll_to_block(index);
     }
 
     fn follow_link(self: &Rc<Self>, uri: &str) {
@@ -1021,33 +1003,6 @@ impl Window {
         }
     }
 
-    /// Checks or unchecks a task in the note on disk.
-    fn toggle_task(self: &Rc<Self>, block: usize, offset: usize) {
-        let Some(store) = self.store.borrow().clone() else { return };
-        let Some((path, known)) = self.open.borrow().as_ref().map(|o| (o.path.clone(), o.disk.clone())) else { return };
-        let Ok(text) = store.read(&path) else { return };
-        if text != known {
-            // Changed elsewhere since it was shown: show the new version instead of guessing.
-            self.reload_open_note();
-            self.toast("The note had changed; it is now up to date");
-            return;
-        }
-        let mut parsed = md::parse(&text);
-        let Some(toggled) = parsed.get(block).and_then(|b| render::toggle_task(&b.source, offset)) else { return };
-        parsed[block].source = toggled;
-        let new_text = md::join(&parsed, text.ends_with('\n'));
-        match store.save(&path, &new_text) {
-            Ok(()) => {
-                if let Some(o) = self.open.borrow_mut().as_mut() {
-                    o.disk = new_text.clone();
-                }
-                self.set_buffer_text(&new_text);
-                self.render_note(&new_text, true);
-            }
-            Err(e) => self.toast(&format!("Couldn't save: {e}")),
-        }
-    }
-
     /// After a change on disk: shows the open note's new text, unless it is being edited (then the
     /// next save notices and keeps both versions).
     fn reload_open_note(self: &Rc<Self>) {
@@ -1065,9 +1020,9 @@ impl Window {
                 if self.source_toggle.is_active() {
                     self.replace_buffer_keeping_cursor(&text);
                 } else {
-                    self.set_buffer_text(&text);
-                    self.render_note(&text, true);
+                    self.editor.reload(&text);
                 }
+                self.rebuild_toc();
             }
             Ok(_) => {}
             Err(_) if !store.exists(&path) => {
@@ -1087,13 +1042,22 @@ impl Window {
             return;
         }
         if on {
+            self.editor.finish();
+            let text = self.editor.text();
+            self.set_buffer_text(&text);
             self.note_stack.set_visible_child_name("source");
             self.source_view.grab_focus();
         } else {
-            self.save_now();
             let text = self.buffer_text();
-            self.render_note(&text, false);
+            self.editor.set_text(&text);
+            self.note_stack.set_visible_child_name("rendered");
         }
+        self.rebuild_toc();
+    }
+
+    /// The open note's text as it is being edited, in whichever editor is showing.
+    fn current_text(&self) -> String {
+        if self.source_toggle.is_active() { self.buffer_text() } else { self.editor.text() }
     }
 
     fn buffer_text(&self) -> String {
@@ -1154,7 +1118,7 @@ impl Window {
     fn save_text(self: &Rc<Self>) {
         let Some(store) = self.store.borrow().clone() else { return };
         let Some((path, known)) = self.open.borrow().as_ref().map(|o| (o.path.clone(), o.disk.clone())) else { return };
-        let text = self.buffer_text();
+        let text = self.current_text();
         if text == known {
             return;
         }
@@ -1175,7 +1139,12 @@ impl Window {
             if let Some(o) = self.open.borrow_mut().as_mut() {
                 o.disk = theirs.clone();
             }
-            self.replace_buffer_keeping_cursor(&theirs);
+            if self.source_toggle.is_active() {
+                self.replace_buffer_keeping_cursor(&theirs);
+            } else {
+                self.editor.reload(&theirs);
+            }
+            self.rebuild_toc();
             self.update_note_title(&path, &theirs);
             return;
         }

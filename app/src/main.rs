@@ -2,6 +2,7 @@
 //! desktop client keeps in sync, laid out like the Android app (quick notes, pages, tags).
 
 mod blocks;
+mod editor;
 mod markup;
 mod picture;
 mod settings;
@@ -35,6 +36,8 @@ const CSS: &str = r#"
 .sidebar-heading { margin: 12px 6px 2px 6px; }
 .crumbs { padding: 0 6px; }
 .source-editor { font-size: 1.0em; }
+.block-editing { background: alpha(@accent_bg_color, 0.07); border-radius: 6px; padding: 4px 6px; margin: 0 -6px; }
+.block-editing textview, .block-editing text { background: transparent; }
 "#;
 
 fn main() -> gtk::glib::ExitCode {
@@ -51,6 +54,8 @@ fn main() -> gtk::glib::ExitCode {
         app.set_accels_for_action("win.search", &["<Control>f"]);
         app.set_accels_for_action("win.toggle-source", &["<Control>e"]);
         app.set_accels_for_action("win.toc", &["<Control>t"]);
+        app.set_accels_for_action("win.undo", &["<Control>z"]);
+        app.set_accels_for_action("win.redo", &["<Control><Shift>z", "<Control>y"]);
         app.set_accels_for_action("window.close", &["<Control>w"]);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
 
