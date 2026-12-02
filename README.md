@@ -85,6 +85,7 @@ core/   pigeon-core: no GTK, unit-tested
 app/    pigeon-notes: the GTK app
   src/window.rs         the window: tiers, note list, the open note, file watching, saving
   src/blocks.rs         a note's blocks as widgets
+  src/picture.rs        a picture that fits the column
   src/markup.rs         styled text as Pango markup
   src/update.rs         checking for, downloading and restarting into updates
 data/   desktop file, icon, metainfo

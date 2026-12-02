@@ -217,20 +217,10 @@ fn image(alt: &str, src: &str, ctx: &Context) -> gtk::Widget {
                 };
                 return text_label(&[broken], ctx).upcast();
             };
-            let pic = gtk::Picture::for_paintable(&texture);
-            pic.set_alternative_text(Some(alt));
+            let pic = crate::picture::Picture::new(&texture);
             pic.set_tooltip_text(Some(alt).filter(|a| !a.is_empty()));
-            pic.set_can_shrink(true);
-            pic.set_content_fit(gtk::ContentFit::Contain);
-            // Never wider than the picture itself (no blurry upscaling), narrower when the column
-            // is; the height follows from the aspect ratio.
-            let clamp = adw::Clamp::builder()
-                .maximum_size(texture.width())
-                .tightening_threshold(texture.width())
-                .halign(gtk::Align::Start)
-                .child(&pic)
-                .build();
-            clamp.upcast()
+            pic.update_property(&[gtk::accessible::Property::Label(alt)]);
+            pic.upcast()
         }
         None => {
             let missing = Span {

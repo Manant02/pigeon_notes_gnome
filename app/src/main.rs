@@ -3,6 +3,7 @@
 
 mod blocks;
 mod markup;
+mod picture;
 mod settings;
 mod update;
 mod window;
