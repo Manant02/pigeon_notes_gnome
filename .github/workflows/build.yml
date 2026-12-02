@@ -59,6 +59,7 @@ jobs:
           ARCHIVE: ${{ steps.pack.outputs.archive }}
         run: |
           # The release must point at exactly this commit: the app compares build numbers.
+          # The notes are the commit message without its attribution trailers.
           gh release create "build-$BUILD" "$ARCHIVE" --target "$GITHUB_SHA" \
             --title "Build $BUILD ($(basename "$ARCHIVE" -x86_64.tar.gz | sed 's/pigeon-notes-//'))" \
-            --notes "$(git log -1 --format=%B "$GITHUB_SHA")"
+            --notes "$(git log -1 --format=%B "$GITHUB_SHA" | sed -E '/^(Co-Authored-By|Claude-Session):/Id')"
