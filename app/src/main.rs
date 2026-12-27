@@ -3,8 +3,10 @@
 
 mod editor;
 mod home;
+mod keyring;
 mod live;
 mod manage;
+mod nextcloud;
 mod settings;
 mod tiles;
 mod update;
@@ -61,6 +63,7 @@ fn main() -> gtk::glib::ExitCode {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
         style.connect_dark_notify(move |s| accents.load_from_string(&tiles::accent_css(s.is_dark())));
+        app.set_accels_for_action("win.preferences", &["<Control>comma"]);
         app.set_accels_for_action("win.home", &["<Alt>Home"]);
         app.set_accels_for_action("win.new-note", &["<Control>n"]);
         app.set_accels_for_action("win.find", &["<Control>f"]);
@@ -94,7 +97,8 @@ fn main() -> gtk::glib::ExitCode {
         app.add_action(&about);
     });
     app.connect_activate(|app| {
-        if let Some(w) = app.active_window() {
+        // The one there is may be hidden, syncing for the last time.
+        if let Some(w) = app.windows().first() {
             w.present();
             return;
         }

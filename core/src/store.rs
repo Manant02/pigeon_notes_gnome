@@ -40,6 +40,11 @@ impl Store {
         Store { root: root.into(), remove }
     }
 
+    /// Removes a file or folder and nothing else.
+    pub(crate) fn remove(&self, path: &str) -> io::Result<()> {
+        (self.remove)(&self.file(path))
+    }
+
     pub fn file(&self, path: &str) -> PathBuf {
         if path.is_empty() { self.root.clone() } else { self.root.join(path) }
     }
@@ -274,7 +279,7 @@ impl Store {
         })
     }
 
-    fn unique_path(&self, dir: &str, stem: &str, ext: &str) -> String {
+    pub(crate) fn unique_path(&self, dir: &str, stem: &str, ext: &str) -> String {
         let mut candidate = paths::join(dir, &format!("{stem}{ext}"));
         let mut n = 2;
         while self.exists(&candidate) {

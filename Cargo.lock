@@ -1218,10 +1218,12 @@ dependencies = [
  "htmd",
  "pulldown-cmark",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
  "tar",
+ "ureq",
 ]
 
 [[package]]

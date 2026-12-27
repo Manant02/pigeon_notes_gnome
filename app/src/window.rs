@@ -6,7 +6,9 @@ use crate::editor::Editor;
 use crate::home::{self, Event, Home};
 use crate::live::{self, LiveView};
 use crate::manage::set_accent;
+use crate::nextcloud::Nextcloud;
 use crate::settings::Settings;
+use crate::tiles;
 use crate::update;
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -111,6 +113,9 @@ pub struct Window {
     switching: Cell<bool>,
     /// Says when a newer build has been installed and offers to restart into it.
     banner: adw::Banner,
+    pub(crate) sync_banner: adw::Banner,
+    pub(crate) sidebar_title: adw::WindowTitle,
+    pub(crate) cloud: Nextcloud,
     /// The newest build installed so far: this one, or one installed by an update while running.
     installed_build: Cell<u32>,
     /// Set while an update is checked for or installed, so two never run at once.
@@ -132,7 +137,7 @@ impl Window {
         menu.append(Some("New Note"), Some("win.new-note"));
         menu.append(Some("New Page…"), Some("win.new-page"));
         menu.append(Some("New Tag…"), Some("win.new-tag"));
-        menu.append(Some("Choose Notes Folder…"), Some("win.choose-folder"));
+        menu.append(Some("Preferences"), Some("win.preferences"));
         menu.append(Some("Check for Updates"), Some("win.check-updates"));
         menu.append(Some("About Pigeon Notes"), Some("app.about"));
         let menu_button = gtk::MenuButton::builder()
@@ -141,6 +146,8 @@ impl Window {
             .tooltip_text("Main Menu")
             .build();
         sidebar_header.pack_end(&menu_button);
+        let sidebar_title = adw::WindowTitle::new("Pigeon Notes", "");
+        sidebar_header.set_title_widget(Some(&sidebar_title));
         let sidebar_view = adw::ToolbarView::new();
         sidebar_view.add_top_bar(&sidebar_header);
         sidebar_view.set_content(Some(&scrolled(&sidebar)));
@@ -306,11 +313,20 @@ impl Window {
             .build();
         choose.add_css_class("pill");
         choose.add_css_class("suggested-action");
+        let sign_in = gtk::Button::builder()
+            .label("Sync with Nextcloud…")
+            .halign(gtk::Align::Center)
+            .action_name("win.preferences")
+            .build();
+        sign_in.add_css_class("pill");
+        let start = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        start.append(&choose);
+        start.append(&sign_in);
         let welcome = adw::StatusPage::builder()
             .icon_name("folder-documents-symbolic")
             .title("Where Are Your Notes?")
-            .description("Choose the Notes folder that the Nextcloud desktop client keeps in sync, for example ~/Nextcloud/Notes.")
-            .child(&choose)
+            .description("Choose the Notes folder that the Nextcloud desktop client keeps in sync, for example ~/Nextcloud/Notes. Without that client, Pigeon Notes can sync the notes itself.")
+            .child(&start)
             .build();
         let welcome_view = adw::ToolbarView::new();
         welcome_view.add_top_bar(&adw::HeaderBar::new());
@@ -322,6 +338,8 @@ impl Window {
         let banner = adw::Banner::new("");
         let whole = gtk::Box::new(gtk::Orientation::Vertical, 0);
         whole.append(&banner);
+        let sync_banner = adw::Banner::new("");
+        whole.append(&sync_banner);
         whole.append(&main_stack);
         main_stack.set_vexpand(true);
         let toasts = adw::ToastOverlay::new();
@@ -385,6 +403,9 @@ impl Window {
             prefer_source: Cell::new(false),
             switching: Cell::new(false),
             banner,
+            sync_banner,
+            sidebar_title,
+            cloud: Nextcloud::default(),
             installed_build: Cell::new(update::build()),
             updating: Cell::new(false),
             restart_into: RefCell::default(),
@@ -400,6 +421,7 @@ impl Window {
             win.set_notes_dir(dir);
         }
         win.start_update_checks();
+        win.start_nextcloud();
         win
     }
 
@@ -477,7 +499,12 @@ impl Window {
         let w = self.clone();
         self.window.connect_close_request(move |_| {
             w.close_note();
-            glib::Propagation::Proceed
+            // A new build is to start at once; it syncs then.
+            if w.restart_into.borrow().is_some() || w.may_close() {
+                glib::Propagation::Proceed
+            } else {
+                glib::Propagation::Stop
+            }
         });
     }
 
@@ -499,6 +526,7 @@ impl Window {
             }
         });
         self.window.add_action(&format);
+        action("preferences", Box::new(|w| w.show_preferences()));
         action("choose-folder", Box::new(|w| w.choose_folder()));
         action("new-note", Box::new(|w| w.new_note()));
         action("new-page", Box::new(|w| w.new_page()));
@@ -586,7 +614,7 @@ impl Window {
 
     // ---- The notes folder --------------------------------------------------------------------
 
-    fn choose_folder(self: &Rc<Self>) {
+    pub(crate) fn choose_folder(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder().title("Choose the Notes Folder").modal(true).build();
         if let Some(dir) = self.store.borrow().as_ref().map(|s| s.root.clone()).or_else(Settings::guess_notes_dir) {
             dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
@@ -602,7 +630,7 @@ impl Window {
         });
     }
 
-    fn set_notes_dir(self: &Rc<Self>, dir: PathBuf) {
+    pub(crate) fn set_notes_dir(self: &Rc<Self>, dir: PathBuf) {
         self.close_note();
         *self.store.borrow_mut() = Some(Store::new(&dir, trash));
         *self.library.borrow_mut() = Library::default();
@@ -646,6 +674,7 @@ impl Window {
                 while rx.try_recv().is_ok() {}
                 let Some(w) = w.upgrade() else { break };
                 w.refresh();
+                w.request_sync(4);
             }
         });
     }
@@ -800,6 +829,7 @@ impl Window {
 
     fn rebuild_sidebar(self: &Rc<Self>) {
         self.rebuilding.set(true);
+        let focused = tiles::take_focus(&self.sidebar);
         while let Some(child) = self.sidebar.first_child() {
             self.sidebar.remove(&child);
         }
@@ -870,6 +900,7 @@ impl Window {
             self.sidebar.select_row(self.sidebar.row_at_index(i as i32).as_ref());
         }
         *self.sidebar_sources.borrow_mut() = sources;
+        tiles::give_focus(&self.sidebar, focused);
         self.rebuilding.set(false);
     }
 
@@ -901,6 +932,8 @@ impl Window {
 
     fn rebuild_list(self: &Rc<Self>) {
         self.rebuilding.set(true);
+        let focused = tiles::take_focus(&self.list);
+        tiles::take_focus(&self.crumbs);
         while let Some(child) = self.list.first_child() {
             self.list.remove(&child);
         }
@@ -1002,6 +1035,7 @@ impl Window {
         self.list_page.set_title(&title);
         *self.list_actions.borrow_mut() = actions;
         self.select_open_in_list();
+        tiles::give_focus(&self.list, focused);
         self.rebuilding.set(false);
     }
 

@@ -1,7 +1,7 @@
 //! The Home tab: every note at a glance, like the start screen on the phone. Quick notes on the
 //! left; on the right the pages as tiles and below them the tagged notes behind a row of filters.
 
-use crate::tiles::{Flow, Tiles, add_tile, note_tile, page_tile};
+use crate::tiles::{self, Flow, Tiles, add_tile, note_tile, page_tile};
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use pigeon_core::folder_tree;
@@ -295,6 +295,7 @@ impl Home {
 
     fn fill(self: &Rc<Self>) {
         let (s, prefs) = self.shown.borrow().clone();
+        let focused = [&self.quick, &self.pages].map(tiles::take_focus);
         self.quick.clear();
         for n in &s.quick {
             self.quick.add(&self.note(n));
@@ -324,6 +325,9 @@ impl Home {
         let h = self.clone();
         droppable(&add, "page", move |dragged| h.send(Event::PlacePage(dragged, None)));
         self.pages.add(&add);
+        for (t, focused) in [&self.quick, &self.pages].into_iter().zip(focused) {
+            tiles::give_focus(t, focused);
+        }
         self.fill_tagged();
     }
 
@@ -331,6 +335,7 @@ impl Home {
     fn fill_tagged(self: &Rc<Self>) {
         let s = self.shown.borrow().0.clone();
         let filter = self.filter.borrow().clone();
+        let focused = (tiles::take_focus(&self.pills), tiles::take_focus(&self.tagged));
         self.pills.clear();
         let pill = |label: &str, value: Filter| {
             let b = gtk::ToggleButton::with_label(label);
@@ -376,6 +381,8 @@ impl Home {
             any = true;
         }
         self.tagged.set_visible(any);
+        tiles::give_focus(&self.pills, focused.0);
+        tiles::give_focus(&self.tagged, focused.1);
         self.tagged_empty.set_visible(!any);
         self.tagged_empty.set_text(&match &filter {
             Filter::All => "No tagged notes yet. Right-click a quick note to tag it.".to_string(),
@@ -386,6 +393,7 @@ impl Home {
 
     /// The tab itself, or the notes that match the search.
     fn show_results(self: &Rc<Self>) {
+        tiles::take_focus(&self.results);
         self.results.clear();
         let query = self.search.text().trim().to_string();
         if query.is_empty() {

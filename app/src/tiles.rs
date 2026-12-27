@@ -290,3 +290,23 @@ pub fn accent_css(dark: bool) -> String {
     }
     css
 }
+
+/// Before `container` is emptied to be filled anew: takes the keyboard focus off its children and
+/// says which one had it. GTK would leave the focus on a widget that is gone, and the window's
+/// shortcuts would do nothing until something else is clicked.
+pub fn take_focus(container: &impl IsA<gtk::Widget>) -> Option<usize> {
+    let window = container.root().and_downcast::<gtk::Window>()?;
+    let focus = gtk::prelude::GtkWindowExt::focus(&window)?;
+    let index = children(container).position(|c| c == focus || focus.is_ancestor(&c))?;
+    gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+    Some(index)
+}
+
+/// Gives the focus back to the child in that place, or to the last one.
+pub fn give_focus(container: &impl IsA<gtk::Widget>, index: Option<usize>) {
+    if let Some(index) = index
+        && let Some(child) = children(container).take(index + 1).last()
+    {
+        child.grab_focus();
+    }
+}

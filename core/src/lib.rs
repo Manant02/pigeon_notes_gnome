@@ -16,4 +16,5 @@ pub mod note_text;
 pub mod page_prefs;
 pub mod paths;
 pub mod store;
+pub mod sync;
 pub mod update;

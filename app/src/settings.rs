@@ -1,12 +1,17 @@
 //! Settings kept on this computer, in `~/.config/pigeon-notes/settings.json`.
 
+use pigeon_core::sync::dav::Account;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
-    /// The local copy of the notes folder, kept in sync by the Nextcloud desktop client.
+    /// The local copy of the notes folder, kept in sync by the Nextcloud desktop client or by the
+    /// app itself.
     pub notes_dir: Option<PathBuf>,
+    /// The account the app syncs the folder with; its password is in the keyring.
+    #[serde(default)]
+    pub account: Option<Account>,
 }
 
 fn file() -> PathBuf {
