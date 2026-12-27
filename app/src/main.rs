@@ -1,10 +1,8 @@
 //! Pigeon Notes for the GNOME desktop: reads and edits the Markdown notes folder that the Nextcloud
 //! desktop client keeps in sync, laid out like the Android app (quick notes, pages, tags).
 
-mod blocks;
 mod editor;
-mod markup;
-mod picture;
+mod live;
 mod settings;
 mod update;
 mod window;
@@ -15,29 +13,19 @@ use gtk::{gdk, gio};
 pub const APP_ID: &str = "ch.antoinette.PigeonNotes";
 
 const CSS: &str = r#"
-.note { padding: 32px 24px 64px 24px; }
-.heading-block { margin-top: 10px; }
-.quote { border-left: 3px solid alpha(currentColor, 0.25); padding: 2px 0 2px 14px; }
-.alert-note { border-left-color: @accent_color; }
-.alert-tip { border-left-color: @success_color; }
-.alert-important { border-left-color: #9141ac; }
-.alert-warning { border-left-color: @warning_color; }
-.alert-caution { border-left-color: @error_color; }
-.alert-note .alert-title { color: @accent_color; }
-.alert-tip .alert-title { color: @success_color; }
-.alert-warning .alert-title { color: @warning_color; }
-.alert-caution .alert-title { color: @error_color; }
-.code-block { border-radius: 8px; }
-.math-block { font-family: serif; font-style: italic; padding: 6px; }
+textview.live, textview.live text { background: transparent; }
 .md-table { border: 1px solid alpha(currentColor, 0.15); border-radius: 6px; }
-.md-th { font-weight: bold; padding: 6px 12px; background: alpha(currentColor, 0.06); }
-.md-td { padding: 6px 12px; border-top: 1px solid alpha(currentColor, 0.1); }
+.md-table text { min-height: 20px; }
+text.md-th { font-weight: bold; padding: 6px 12px; background: alpha(currentColor, 0.06); }
+text.md-td { padding: 6px 12px; border-top: 1px solid alpha(currentColor, 0.1); }
+.md-table text:focus-within { box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.5); }
+.table-frame .table-menu { opacity: 0; transition: opacity 150ms; }
+.table-frame:hover .table-menu, .table-frame.active .table-menu { opacity: 1; }
 .md-even { background: alpha(currentColor, 0.03); }
 .sidebar-heading { margin: 12px 6px 2px 6px; }
 .crumbs { padding: 0 6px; }
 .source-editor { font-size: 1.0em; }
-.block-editing { background: alpha(@accent_bg_color, 0.07); border-radius: 6px; padding: 4px 6px; margin: 0 -6px; }
-.block-editing textview, .block-editing text { background: transparent; }
+.find-bar { padding: 6px 12px; }
 "#;
 
 fn main() -> gtk::glib::ExitCode {
@@ -51,11 +39,11 @@ fn main() -> gtk::glib::ExitCode {
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
         app.set_accels_for_action("win.new-note", &["<Control>n"]);
-        app.set_accels_for_action("win.search", &["<Control>f"]);
-        app.set_accels_for_action("win.toggle-source", &["<Control>e"]);
-        app.set_accels_for_action("win.toc", &["<Control>t"]);
-        app.set_accels_for_action("win.undo", &["<Control>z"]);
-        app.set_accels_for_action("win.redo", &["<Control><Shift>z", "<Control>y"]);
+        app.set_accels_for_action("win.find", &["<Control>f"]);
+        app.set_accels_for_action("win.search-notes", &["<Control><Shift>f"]);
+        app.set_accels_for_action("win.replace", &["<Control>h"]);
+        app.set_accels_for_action("win.toggle-source", &["<Control>e", "<Control>slash"]);
+        app.set_accels_for_action("win.toc", &["<Control><Shift>1", "<Control>exclam"]);
         app.set_accels_for_action("window.close", &["<Control>w"]);
         app.set_accels_for_action("app.quit", &["<Control>q"]);
 

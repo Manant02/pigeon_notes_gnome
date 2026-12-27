@@ -2,8 +2,8 @@
 //! open note on the right. The folder on disk is the truth: every change in it (from this app, the
 //! Nextcloud client or another editor) is picked up by a file watcher and shown.
 
-use crate::blocks;
 use crate::editor::Editor;
+use crate::live::{self, LiveView};
 use crate::settings::Settings;
 use crate::update;
 use adw::prelude::*;
@@ -75,7 +75,7 @@ pub struct Window {
     note_page: adw::NavigationPage,
     note_title: adw::WindowTitle,
     note_stack: gtk::Stack,
-    /// The note, rendered block by block with one block edited as Markdown.
+    /// The note as it is meant to look, and editable.
     editor: Rc<Editor>,
     source_view: sourceview5::View,
     source_buffer: sourceview5::Buffer,
@@ -198,6 +198,12 @@ impl Window {
             .menu_model(&note_menu)
             .tooltip_text("Note Menu")
             .build();
+        let format_button = gtk::MenuButton::builder()
+            .icon_name("format-text-rich-symbolic")
+            .menu_model(&LiveView::menu())
+            .tooltip_text("Format and Insert")
+            .build();
+        note_header.pack_start(&format_button);
         note_header.pack_end(&note_menu_button);
         note_header.pack_end(&toc_button);
         note_header.pack_end(&source_toggle);
@@ -216,13 +222,19 @@ impl Window {
                 w.editor_changed();
             }
         });
-        let editor = Editor::new(on_link, on_changed);
+        let b = back.clone();
+        let on_message: Rc<dyn Fn(&str)> = Rc::new(move |text: &str| {
+            if let Some(w) = b.borrow().upgrade() {
+                w.toast(text);
+            }
+        });
+        let editor = Editor::new(on_link, on_changed, on_message);
 
         let source_buffer = sourceview5::Buffer::new(None);
         if let Some(md) = sourceview5::LanguageManager::default().language("markdown") {
             source_buffer.set_language(Some(&md));
         }
-        blocks::apply_scheme(&source_buffer);
+        source_buffer.set_style_scheme(live::scheme().as_ref());
         let source_view = sourceview5::View::with_buffer(&source_buffer);
         source_view.set_wrap_mode(gtk::WrapMode::WordChar);
         source_view.set_monospace(true);
@@ -335,7 +347,7 @@ impl Window {
             source_toggle,
             toc_list,
             toc_popover,
-            note_actions: vec![toc_button.upcast(), note_menu_button.upcast()],
+            note_actions: vec![toc_button.upcast(), note_menu_button.upcast(), format_button.upcast()],
             store: RefCell::default(),
             library: RefCell::default(),
             source: RefCell::new(Source::Quick),
@@ -432,7 +444,7 @@ impl Window {
         });
 
         let buffers = self.source_buffer.clone();
-        adw::StyleManager::default().connect_dark_notify(move |_| blocks::apply_scheme(&buffers));
+        adw::StyleManager::default().connect_dark_notify(move |_| buffers.set_style_scheme(live::scheme().as_ref()));
 
         let w = self.clone();
         self.window.connect_close_request(move |_| {
@@ -448,6 +460,17 @@ impl Window {
             a.connect_activate(move |_, _| f(&w));
             self.window.add_action(&a);
         };
+        let format = gio::SimpleAction::new("format", Some(glib::VariantTy::STRING));
+        let w = self.clone();
+        format.connect_activate(move |_, name| {
+            if w.open.borrow().is_some()
+                && !w.source_toggle.is_active()
+                && let Some(name) = name.and_then(|n| n.str())
+            {
+                w.editor.command(name);
+            }
+        });
+        self.window.add_action(&format);
         action("choose-folder", Box::new(|w| w.choose_folder()));
         action("new-note", Box::new(|w| w.new_note()));
         action("delete-note", Box::new(|w| w.delete_note()));
@@ -459,11 +482,24 @@ impl Window {
                 }
             }),
         );
+        action("search-notes", Box::new(|w| w.search_notes()));
+        // In the note when that has the focus, else in the list of notes.
         action(
-            "search",
+            "find",
             Box::new(|w| {
-                w.search_bar.set_search_mode(true);
-                w.search.grab_focus();
+                if !w.source_toggle.is_active() && w.editor.is_active() {
+                    w.editor.find(false);
+                } else {
+                    w.search_notes();
+                }
+            }),
+        );
+        action(
+            "replace",
+            Box::new(|w| {
+                if w.open.borrow().is_some() && !w.source_toggle.is_active() {
+                    w.editor.find(true);
+                }
             }),
         );
         action(
@@ -491,9 +527,6 @@ impl Window {
             }),
         );
         action("check-updates", Box::new(|w| w.check_for_update(true)));
-        // Undo and redo of the hybrid editor; the Markdown source editor has its own.
-        action("undo", Box::new(|w| w.editor.undo()));
-        action("redo", Box::new(|w| w.editor.redo()));
         action(
             "toc",
             Box::new(|w| {
@@ -502,6 +535,11 @@ impl Window {
                 }
             }),
         );
+    }
+
+    fn search_notes(&self) {
+        self.search_bar.set_search_mode(true);
+        self.search.grab_focus();
     }
 
     // ---- The notes folder --------------------------------------------------------------------
@@ -871,7 +909,6 @@ impl Window {
     /// without any change is dropped again.
     fn close_note(self: &Rc<Self>) {
         if self.open.borrow().is_some() && !self.source_toggle.is_active() {
-            // Leaving the block being edited can still change it (a code fence left open is closed).
             self.editor.finish();
         }
         self.save_now();
@@ -914,7 +951,7 @@ impl Window {
         self.note_page.set_title(&title);
     }
 
-    /// After every change in the hybrid editor: save it, and keep the contents up to date.
+    /// After every change in the live editor: save it, and keep the contents up to date.
     fn editor_changed(self: &Rc<Self>) {
         self.schedule_save();
         self.rebuild_toc();

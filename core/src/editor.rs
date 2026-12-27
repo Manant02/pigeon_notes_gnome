@@ -95,6 +95,13 @@ impl Document {
         d
     }
 
+    /// A document of blocks already read, for one edit of a text whose lines all have a block (see `live.rs`).
+    pub fn from_blocks(blocks: Vec<Block>) -> Self {
+        let mut d = Document::new("");
+        d.blocks = d.with_ids(blocks, &[]);
+        d
+    }
+
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }

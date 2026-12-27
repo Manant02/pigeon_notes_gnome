@@ -1,534 +1,356 @@
-//! The block-hybrid editor, like the Android app's: the note is shown rendered, block by block, and
-//! the block that is clicked turns into its raw Markdown for editing. Enter, Backspace, the arrow
-//! keys and undo work across blocks; what they do to the note is decided by
-//! `pigeon_core::editor::Document`, a port of the Android app's document model.
-//!
-//! The Markdown is kept verbatim: only the block being edited changes, so notes stay as written
-//! for the phone, Obsidian and Zettlr.
+//! The open note in the live editor (`live/`), with the bar to find and replace text in it, and
+//! what the window needs to load it and save it.
 
-use crate::blocks::{self, Context};
-use gtk::{gdk, glib, pango};
-use pigeon_core::editor::{self as doc, Document, EnterAction};
-use pigeon_core::markdown::blocks::{Block, BlockKind};
+use crate::live::LiveView;
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use pigeon_core::commands::find_all;
+use pigeon_core::live::{Edit, pieces};
+use pigeon_core::markdown::Block;
+use pigeon_core::note_text;
 use pigeon_core::store::Store;
-use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
-/// The note being shown and edited.
 pub struct Editor {
-    /// The scrolled column of blocks: what the window shows.
-    pub widget: gtk::ScrolledWindow,
-    column: gtk::Box,
-    doc: RefCell<Document>,
-    note: RefCell<Option<(Store, String)>>,
-    /// The widget of each block on screen, in order; the field for the block being edited.
-    widgets: RefCell<Vec<gtk::Widget>>,
-    /// Rendered blocks by id, with the source they show, reused while they don't change.
-    cache: RefCell<HashMap<u64, (String, gtk::Widget)>>,
-    /// The field of the block being edited.
-    field: RefCell<Option<sourceview5::View>>,
-    /// Set while the app itself changes the field, so that isn't taken for typing.
-    updating: Cell<bool>,
-    /// Set when a click opened a link, so the same click doesn't also open the block.
-    link_clicked: Cell<bool>,
-    on_link: Rc<dyn Fn(&str)>,
-    /// Called after every change of the text, to save it.
-    on_changed: Rc<dyn Fn()>,
+    /// The find bar and the note below it: what the window shows.
+    pub widget: gtk::Box,
+    view: LiveView,
+    /// The note as it was loaded, to give back unless it is changed.
+    loaded: RefCell<String>,
+    /// The view couldn't take the text as it is: it is shown, but never saved.
+    read_only: Cell<bool>,
+    find_bar: gtk::Revealer,
+    find_entry: gtk::SearchEntry,
+    replace_entry: gtk::Entry,
+    replace_row: gtk::Box,
+    count: gtk::Label,
+    exact: gtk::ToggleButton,
+    found: RefCell<Vec<(usize, usize)>>,
+    current: Cell<usize>,
+}
+
+/// The text the view shows for a note: without its final newline, and with plain line breaks.
+fn shown(text: &str) -> String {
+    let text = if dos(text) { text.replace("\r\n", "\n") } else { text.to_string() };
+    text.strip_suffix('\n').map(str::to_string).unwrap_or(text)
+}
+
+/// Whether every line ends the way Windows programs end them.
+fn dos(text: &str) -> bool {
+    text.contains("\r\n") && text.matches('\n').count() == text.matches("\r\n").count()
+}
+
+/// What to save for the view's text: the note as it was if nothing changed, else the text with one
+/// newline at its end and the line endings the note had.
+fn to_save(view: &str, loaded: &str) -> String {
+    if view == shown(loaded) {
+        return loaded.to_string();
+    }
+    let text = format!("{}\n", view.trim_end_matches('\n'));
+    if dos(loaded) { text.replace('\n', "\r\n") } else { text }
 }
 
 impl Editor {
-    pub fn new(on_link: Rc<dyn Fn(&str)>, on_changed: Rc<dyn Fn()>) -> Rc<Editor> {
-        let column = gtk::Box::new(gtk::Orientation::Vertical, 12);
-        column.add_css_class("note");
-        column.set_valign(gtk::Align::Start);
-        let clamp = adw::Clamp::builder().maximum_size(760).tightening_threshold(600).child(&column).build();
-        let widget = gtk::ScrolledWindow::builder()
-            .child(&clamp)
+    pub fn new(on_link: Rc<dyn Fn(&str)>, on_changed: Rc<dyn Fn()>, on_message: Rc<dyn Fn(&str)>) -> Rc<Editor> {
+        let icon = |name: &str, tip: &str| {
+            let b = gtk::Button::builder().icon_name(name).tooltip_text(tip).focus_on_click(false).build();
+            b.add_css_class("flat");
+            b
+        };
+        let find_entry = gtk::SearchEntry::builder().placeholder_text("Find in note").hexpand(true).build();
+        let count = gtk::Label::new(None);
+        count.add_css_class("dim-label");
+        count.add_css_class("caption");
+        let exact = gtk::ToggleButton::builder().label("Aa").tooltip_text("Match Case").focus_on_click(false).build();
+        exact.add_css_class("flat");
+        let previous = icon("go-up-symbolic", "Previous Match");
+        let next = icon("go-down-symbolic", "Next Match");
+        let close = icon("window-close-symbolic", "Close");
+        let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        find_row.append(&find_entry);
+        find_row.append(&count);
+        for w in [exact.upcast_ref::<gtk::Widget>(), previous.upcast_ref(), next.upcast_ref(), close.upcast_ref()] {
+            find_row.append(w);
+        }
+        let replace_entry = gtk::Entry::builder().placeholder_text("Replace with").hexpand(true).build();
+        let replace_one = gtk::Button::builder().label("Replace").focus_on_click(false).build();
+        let replace_all = gtk::Button::builder().label("Replace All").focus_on_click(false).build();
+        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for w in [replace_entry.upcast_ref::<gtk::Widget>(), replace_one.upcast_ref(), replace_all.upcast_ref()] {
+            replace_row.append(w);
+        }
+        let bar = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        bar.add_css_class("find-bar");
+        bar.append(&find_row);
+        bar.append(&replace_row);
+        let clamp = adw::Clamp::builder().maximum_size(760).child(&bar).build();
+        let find_bar = gtk::Revealer::builder().child(&clamp).build();
+
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let editor = Rc::new_cyclic(|weak: &std::rc::Weak<Editor>| {
+            let weak = weak.clone();
+            let changed: Rc<dyn Fn()> = Rc::new(move || {
+                if let Some(e) = weak.upgrade()
+                    && e.find_bar.reveals_child()
+                {
+                    e.search(false);
+                }
+                on_changed();
+            });
+            Editor {
+                widget: widget.clone(),
+                view: LiveView::new(on_link, changed, on_message),
+                loaded: RefCell::default(),
+                read_only: Cell::new(false),
+                find_bar: find_bar.clone(),
+                find_entry,
+                replace_entry,
+                replace_row,
+                count,
+                exact,
+                found: RefCell::default(),
+                current: Cell::new(0),
+            }
+        });
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&editor.view)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
-        let editor = Rc::new(Editor {
-            widget,
-            column,
-            doc: RefCell::new(Document::new("")),
-            note: RefCell::default(),
-            widgets: RefCell::default(),
-            cache: RefCell::default(),
-            field: RefCell::default(),
-            updating: Cell::new(false),
-            link_clicked: Cell::new(false),
-            on_link,
-            on_changed,
-        });
-        // A click below the last block starts a new line at the end of the note.
-        let click = gtk::GestureClick::new();
-        let e = Rc::downgrade(&editor);
-        click.connect_released(move |g, _, _, y| {
-            let Some(e) = e.upgrade() else { return };
-            let below = e.column.last_child().is_none_or(|last| {
-                let bottom = last.compute_bounds(&e.widget).map_or(0.0, |b| b.y() + b.height());
-                y as f32 > bottom
-            });
-            if below && e.note.borrow().is_some() {
-                g.set_state(gtk::EventSequenceState::Claimed);
-                e.edit(|d| d.activate_at_end());
+        widget.append(&find_bar);
+        widget.append(&scroll);
+
+        let on = |f: fn(&Editor)| {
+            let e = Rc::downgrade(&editor);
+            move || {
+                if let Some(e) = e.upgrade() {
+                    f(&e);
+                }
             }
+        };
+        let f = on(|e| e.search(true));
+        editor.find_entry.connect_search_changed(move |_| f());
+        let f = on(|e| e.search(true));
+        editor.exact.connect_toggled(move |_| f());
+        let f = on(|e| e.go(1));
+        editor.find_entry.connect_activate(move |_| f());
+        let f = on(|e| e.go(1));
+        editor.find_entry.connect_next_match(move |_| f());
+        let f = on(|e| e.go(-1));
+        editor.find_entry.connect_previous_match(move |_| f());
+        let f = on(|e| e.go(-1));
+        previous.connect_clicked(move |_| f());
+        let f = on(|e| e.go(1));
+        next.connect_clicked(move |_| f());
+        let f = on(Editor::close_find);
+        close.connect_clicked(move |_| f());
+        let f = on(Editor::replace_one);
+        replace_one.connect_clicked(move |_| f());
+        let f = on(Editor::replace_one);
+        editor.replace_entry.connect_activate(move |_| f());
+        let f = on(Editor::replace_all);
+        replace_all.connect_clicked(move |_| f());
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let e = Rc::downgrade(&editor);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(e) = e.upgrade() else { return glib::Propagation::Proceed };
+            match key {
+                gdk::Key::Escape => e.close_find(),
+                gdk::Key::Return if state.contains(gdk::ModifierType::SHIFT_MASK) => e.go(-1),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
         });
-        editor.widget.add_controller(click);
+        bar.add_controller(keys);
         editor
     }
 
     // ---- what the window asks for -----------------------------------------------------------
 
     /// Shows a note, from the top.
-    pub fn load(self: &Rc<Self>, store: Store, path: &str, text: &str) {
-        *self.note.borrow_mut() = Some((store, path.to_string()));
-        self.cache.borrow_mut().clear();
-        self.doc.borrow_mut().load(text);
-        self.rebuild();
-        self.widget.vadjustment().set_value(0.0);
+    pub fn load(&self, store: Store, path: &str, text: &str) {
+        self.close_find();
+        *self.loaded.borrow_mut() = text.to_string();
+        let exact = self.view.load(store, path, &shown(text));
+        // Never so far, but a note must not come out of the editor as something else than went in.
+        self.read_only.set(!exact);
+        self.view.set_editable(exact);
+        if let Some(scroll) = self.view.vadjustment() {
+            scroll.set_value(0.0);
+        }
     }
 
-    /// Shows a newer version of the open note from disk, keeping the block being edited (by
-    /// position) and the scroll position.
-    pub fn reload(self: &Rc<Self>, text: &str) {
-        self.sync_field();
-        let active = self.doc.borrow().active().map(|a| (a.index, a.cursor(), a.at_end));
-        let mut d = self.doc.borrow_mut();
-        d.load(text);
-        match active {
-            Some((_, _, true)) => d.activate_at_end(),
-            Some((index, cursor, false)) => {
-                if let Some(id) = d.blocks().get(index).map(|b| b.id) {
-                    d.activate(id, cursor);
-                }
-            }
-            None => {}
-        }
-        drop(d);
-        self.rebuild();
+    /// Shows a newer version of the open note from disk, keeping the cursor and the scroll position.
+    pub fn reload(&self, text: &str) {
+        *self.loaded.borrow_mut() = text.to_string();
+        self.view.reload(&shown(text));
     }
 
     /// Closes the note.
     pub fn clear(&self) {
-        *self.note.borrow_mut() = None;
-        self.doc.borrow_mut().load("");
-        self.field.borrow_mut().take();
-        self.cache.borrow_mut().clear();
-        self.widgets.borrow_mut().clear();
-        while let Some(child) = self.column.first_child() {
-            self.column.remove(&child);
-        }
+        self.close_find();
+        self.loaded.borrow_mut().clear();
+        self.view.clear();
     }
 
-    /// The note's text, with what is being typed.
+    /// The note's text as it is to be saved.
     pub fn text(&self) -> String {
-        self.sync_field();
-        self.doc.borrow().current_text()
+        let loaded = self.loaded.borrow();
+        if self.read_only.get() { loaded.clone() } else { to_save(&self.view.text(), &loaded) }
     }
 
     /// Replaces the whole text (coming back from the Markdown source editor); undoable.
-    pub fn set_text(self: &Rc<Self>, text: &str) {
-        if self.text() == text {
-            self.finish();
-            return;
-        }
-        self.edit(|d| d.set_doc(text));
-    }
-
-    /// Stops editing the block being edited.
-    pub fn finish(self: &Rc<Self>) {
-        if self.doc.borrow().active().is_some() {
-            self.edit(Document::commit);
+    pub fn set_text(&self, text: &str) {
+        let (old, new) = (self.view.text(), shown(text));
+        *self.loaded.borrow_mut() = text.to_string();
+        if *old != *new {
+            let edit = Edit::between(&old, &new, (0, 0));
+            let at = edit.start + edit.text.len();
+            self.view.apply(&Edit { selection: (at, at), ..edit });
         }
     }
 
-    /// Opens a new note's title for typing, selected. False when it has no `# Title`.
-    pub fn select_title(self: &Rc<Self>) -> bool {
-        let selected = self.doc.borrow_mut().select_title();
-        if selected {
-            self.rebuild();
+    pub fn finish(&self) {
+        self.close_find();
+    }
+
+    /// Selects a new note's title, so typing names it. False when it has none.
+    pub fn select_title(&self) -> bool {
+        self.view.grab_focus();
+        let text = self.view.text();
+        let end = 2 + note_text::NEW_NOTE_TITLE.len();
+        if !text.starts_with(&format!("# {}", note_text::NEW_NOTE_TITLE)) {
+            return false;
         }
-        selected
+        self.view.select(2, end);
+        true
     }
 
-    pub fn undo(self: &Rc<Self>) {
-        self.edit(Document::undo);
+    /// Whether the cursor is in the note (or its find bar).
+    pub fn is_active(&self) -> bool {
+        let focus = self.widget.root().and_then(|r| r.focus());
+        focus.is_some_and(|f| f.is_ancestor(&self.widget))
     }
 
-    pub fn redo(self: &Rc<Self>) {
-        self.edit(Document::redo);
+    /// Runs a formatting command from the menu.
+    pub fn command(&self, name: &str) {
+        self.view.command(name);
     }
 
     /// The blocks of the note, for the table of contents.
     pub fn blocks(&self) -> Vec<Block> {
-        self.doc.borrow().blocks().to_vec()
+        pieces(&self.view.text(), None).into_iter().map(|p| p.block).collect()
     }
 
     pub fn scroll_to_block(&self, index: usize) {
-        let widgets = self.widgets.borrow();
-        let Some(widget) = widgets.get(index) else { return };
-        if let Some(bounds) = widget.compute_bounds(&self.column) {
-            self.widget.vadjustment().set_value((bounds.y() as f64 - 12.0).max(0.0));
+        if let Some(p) = pieces(&self.view.text(), None).get(index) {
+            self.view.scroll_to_top(p.start);
         }
     }
 
-    // ---- editing ----------------------------------------------------------------------------
+    // ---- find and replace -------------------------------------------------------------------
 
-    /// Applies an edit to the document, then shows the result and saves it.
-    fn edit(self: &Rc<Self>, f: impl FnOnce(&mut Document)) {
-        self.sync_field();
-        f(&mut self.doc.borrow_mut());
-        self.rebuild();
-        self.report();
-    }
-
-    /// Tells the window if the text changed.
-    fn report(&self) {
-        if self.doc.borrow_mut().take_changed() {
-            (self.on_changed)();
+    /// Opens the find bar, with what is selected filled in.
+    pub fn find(&self, replace: bool) {
+        self.replace_row.set_visible(replace);
+        let (a, b) = self.view.selection();
+        let selected = self.view.text()[a..b].to_string();
+        self.find_bar.set_reveal_child(true);
+        if !selected.is_empty() && !selected.contains('\n') {
+            self.find_entry.set_text(&selected);
         }
+        self.find_entry.grab_focus();
+        self.find_entry.select_region(0, -1);
+        self.search(true);
     }
 
-    /// Copies the field's text and selection into the document.
-    fn sync_field(&self) {
-        let Some(view) = self.field.borrow().clone() else { return };
-        let buffer = view.buffer();
-        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
-        let (a, b) = buffer.selection_bounds().map_or_else(
-            || {
-                let c = buffer.iter_at_mark(&buffer.get_insert()).offset();
-                (c, c)
-            },
-            |(s, e)| (s.offset(), e.offset()),
-        );
-        let selection = (byte_of(&text, a), byte_of(&text, b));
-        let mut d = self.doc.borrow_mut();
-        let Some(active) = d.active() else { return };
-        if active.text != text {
-            d.set_active_text(&text, selection);
-            d.on_typed();
-        } else {
-            d.set_active_selection(selection);
+    fn close_find(&self) {
+        if !self.find_bar.reveals_child() {
+            return;
+        }
+        let had_focus = self.is_active();
+        self.find_bar.set_reveal_child(false);
+        self.view.set_found(Vec::new(), None);
+        self.found.borrow_mut().clear();
+        if had_focus {
+            self.view.grab_focus();
         }
     }
 
-    // ---- showing the blocks -----------------------------------------------------------------
+    /// Looks for the text in the entry; `show`: goes to the first match from the cursor on.
+    fn search(&self, show: bool) {
+        let found = find_all(&self.view.text(), &self.find_entry.text(), self.exact.is_active());
+        let from = self.view.selection().0;
+        let nearest = found.iter().position(|m| m.0 >= from).unwrap_or(0);
+        *self.found.borrow_mut() = found;
+        self.current.set(nearest);
+        self.show_matches(show);
+    }
 
-    /// Puts the blocks on screen: rendered ones from the cache when unchanged, and the field for
-    /// the block being edited.
-    fn rebuild(self: &Rc<Self>) {
-        let scroll = self.widget.vadjustment().value();
-        let d = self.doc.borrow();
-        let active = d.active().cloned();
-        while let Some(child) = self.column.first_child() {
-            self.column.remove(&child);
-        }
-        let mut old = std::mem::take(&mut *self.cache.borrow_mut());
-        let mut cache = HashMap::new();
-        let mut widgets = Vec::new();
-        let mut field = None;
-        for (i, block) in d.blocks().iter().enumerate() {
-            let widget = if active.as_ref().is_some_and(|a| !a.at_end && a.index == i) {
-                let view = self.field_for(active.as_ref().unwrap());
-                field = Some(view.clone());
-                frame_field(&view, block.kind)
-            } else {
-                let widget = match old.remove(&block.id) {
-                    Some((source, w)) if source == block.source => w,
-                    _ => self.rendered(block),
-                };
-                cache.insert(block.id, (block.source.clone(), widget.clone()));
-                widget
-            };
-            self.column.append(&widget);
-            widgets.push(widget);
-        }
-        if let Some(a) = active.as_ref().filter(|a| a.at_end) {
-            let view = self.field_for(a);
-            field = Some(view.clone());
-            let w = frame_field(&view, BlockKind::Paragraph);
-            self.column.append(&w);
-            widgets.push(w);
-        }
-        drop(d);
-        *self.cache.borrow_mut() = cache;
-        *self.widgets.borrow_mut() = widgets;
-        *self.field.borrow_mut() = field.clone();
-        // Rebuilding briefly empties the column; stay where the reader was.
-        let adj = self.widget.vadjustment();
-        adj.set_value(scroll);
-        let e = Rc::downgrade(self);
-        glib::idle_add_local_once(move || {
-            adj.set_value(scroll);
-            if let (Some(e), Some(view)) = (e.upgrade(), field) {
-                view.grab_focus();
-                e.reveal(&view);
-            }
+    fn show_matches(&self, scroll: bool) {
+        let found = self.found.borrow().clone();
+        let current = self.current.get();
+        self.count.set_text(&match (found.len(), self.find_entry.text().is_empty()) {
+            (_, true) => String::new(),
+            (0, _) => "Nothing found".into(),
+            (n, _) => format!("{} of {n}", current + 1),
         });
-    }
-
-    /// Scrolls just enough for `widget` to be in view.
-    fn reveal(&self, widget: &impl IsA<gtk::Widget>) {
-        let Some(bounds) = widget.compute_bounds(&self.column) else { return };
-        let adj = self.widget.vadjustment();
-        let (top, bottom) = (bounds.y() as f64, (bounds.y() + bounds.height()) as f64);
-        if top < adj.value() {
-            adj.set_value((top - 24.0).max(0.0));
-        } else if bottom > adj.value() + adj.page_size() {
-            adj.set_value(bottom - adj.page_size() + 48.0);
+        self.view.set_found(found.clone(), Some(current));
+        if let Some((a, b)) = found.get(current).filter(|_| scroll) {
+            self.view.show_range(*a, *b);
         }
     }
 
-    /// A rendered block that opens for editing where it is clicked.
-    fn rendered(self: &Rc<Self>, block: &Block) -> gtk::Widget {
-        let Some((store, note_path)) = self.note.borrow().clone() else { return gtk::Box::default().upcast() };
-        let e = Rc::downgrade(self);
-        let on_link: Rc<dyn Fn(&str)> = Rc::new(move |uri: &str| {
-            if let Some(e) = e.upgrade() {
-                e.link_clicked.set(true);
-                (e.on_link)(uri);
-            }
-        });
-        let e = Rc::downgrade(self);
-        let on_task: Rc<dyn Fn(usize, usize)> = Rc::new(move |id, offset| {
-            let e = e.clone();
-            // The checkbox that called this is replaced while rebuilding: do it afterwards.
-            glib::idle_add_local_once(move || {
-                if let Some(e) = e.upgrade() {
-                    e.edit(|d| d.toggle_checkbox(id as u64, offset));
-                }
-            });
-        });
-        let ctx = Context { store, note_path, on_link, on_task };
-        let content = blocks::widget(block, &ctx);
-        let wrapper = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        wrapper.append(&content);
-        wrapper.set_cursor_from_name(Some("text"));
-        let click = gtk::GestureClick::new();
-        // A click on a link sets the flag before this click's release is looked at; one that
-        // never reaches the release (the label took it) must not swallow the next click.
-        let e = Rc::downgrade(self);
-        click.connect_pressed(move |_, _, _, _| {
-            if let Some(e) = e.upgrade() {
-                e.link_clicked.set(false);
-            }
-        });
-        let (e, id) = (Rc::downgrade(self), block.id);
-        click.connect_released(move |g, _, x, y| {
-            let Some(e) = e.upgrade() else { return };
-            g.set_state(gtk::EventSequenceState::Claimed);
-            let wrapper = g.widget().unwrap();
-            let offset = click_offset(&wrapper, x, y);
-            let e2 = e.clone();
-            // After the label has had the click: if it opened a link, the block stays closed.
-            glib::idle_add_local_once(move || {
-                if e2.link_clicked.replace(false) {
-                    return;
-                }
-                let source = e2.doc.borrow().blocks().iter().find(|b| b.id == id).map(|b| b.source.clone());
-                let Some(source) = source else { return };
-                let at = match &offset {
-                    Some((shown, index)) => doc::locate(&source, shown, *index),
-                    None => source.len(),
-                };
-                e2.edit(|d| d.activate(id, at));
-            });
-        });
-        wrapper.add_controller(click);
-        wrapper.upcast()
-    }
-
-    /// The field for the block being edited: its Markdown, with the cursor where the document says.
-    fn field_for(self: &Rc<Self>, active: &doc::Active) -> sourceview5::View {
-        let buffer = sourceview5::Buffer::new(None);
-        if let Some(md) = sourceview5::LanguageManager::default().language("markdown") {
-            buffer.set_language(Some(&md));
-        }
-        blocks::apply_scheme(&buffer);
-        // The document keeps the history, across blocks.
-        buffer.set_enable_undo(false);
-        self.updating.set(true);
-        buffer.set_text(&active.text);
-        let (s, e) = active.selection;
-        let start = buffer.iter_at_offset(char_of(&active.text, s) as i32);
-        let end = buffer.iter_at_offset(char_of(&active.text, e) as i32);
-        buffer.select_range(&end, &start);
-        self.updating.set(false);
-
-        let view = sourceview5::View::with_buffer(&buffer);
-        view.set_wrap_mode(gtk::WrapMode::WordChar);
-        view.set_accepts_tab(false);
-        view.add_css_class("block-field");
-        blocks::measure_when_shown(&view);
-        let code = matches!(
-            active.kind,
-            BlockKind::Code | BlockKind::Math | BlockKind::Table | BlockKind::FrontMatter | BlockKind::Html
-        );
-        view.set_monospace(code);
-        if active.kind == BlockKind::Heading {
-            view.add_css_class(match active.level {
-                1 => "title-1",
-                2 => "title-2",
-                3 => "title-3",
-                _ => "title-4",
-            });
-        }
-
-        let e = Rc::downgrade(self);
-        buffer.connect_changed(move |_| {
-            let Some(e) = e.upgrade() else { return };
-            if !e.updating.get() {
-                e.sync_field();
-                e.report();
-            }
-        });
-
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        let e = Rc::downgrade(self);
-        keys.connect_key_pressed(move |_, key, _, state| {
-            let Some(e) = e.upgrade() else { return glib::Propagation::Proceed };
-            e.key(key, state)
-        });
-        view.add_controller(keys);
-        view
-    }
-
-    /// A key pressed in the field. What isn't handled here is typing, which the field does.
-    fn key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
-        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-        let alt = state.contains(gdk::ModifierType::ALT_MASK);
-        self.sync_field();
-        let Some(a) = self.doc.borrow().active().cloned() else { return glib::Propagation::Proceed };
-        let collapsed = a.selection.0 == a.selection.1;
-        let stop = glib::Propagation::Stop;
-        match key {
-            gdk::Key::z | gdk::Key::Z if ctrl && !shift => self.undo(),
-            gdk::Key::z | gdk::Key::Z | gdk::Key::y if ctrl => self.redo(),
-            gdk::Key::Return | gdk::Key::KP_Enter if !ctrl && !shift && !alt => {
-                let kind = if a.at_end { BlockKind::Paragraph } else { a.kind };
-                let at = a.selection.0;
-                if !collapsed {
-                    // Enter over a selection replaces it, as in any text field, then acts.
-                    self.replace_selection("");
-                    return self.key(key, state);
-                }
-                match doc::enter_action(kind, &a.text, at) {
-                    EnterAction::Split => self.edit(|d| d.split_active(at)),
-                    EnterAction::LeaveList(s, e) => self.edit(|d| d.leave_list_active(s, e)),
-                    EnterAction::Exit => self.edit(Document::exit_active),
-                    EnterAction::Continue(prefix) => self.replace_selection(&format!("\n{prefix}")),
-                    EnterAction::Newline => self.replace_selection("\n"),
-                }
-            }
-            gdk::Key::BackSpace if collapsed && a.selection.0 == 0 && !ctrl => self.edit(Document::join_with_previous),
-            gdk::Key::Escape => self.finish(),
-            // Up on the first line goes to the end of the block above, Down on the last line to
-            // the start of the block below (or a new line after the last one).
-            gdk::Key::Up if !shift && a.index > 0 && self.at_edge(false) => {
-                let prev = self.doc.borrow().blocks().get(a.index - 1).map(|b| (b.id, b.source.len()));
-                match prev {
-                    Some((id, len)) => self.edit(|d| d.activate(id, len)),
-                    None => return glib::Propagation::Proceed,
-                }
-            }
-            gdk::Key::Down if !shift && self.at_edge(true) => {
-                if a.at_end {
-                    return glib::Propagation::Proceed;
-                }
-                let next = self.doc.borrow().blocks().get(a.index + 1).map(|b| b.id);
-                match next {
-                    Some(id) => self.edit(|d| d.activate(id, 0)),
-                    None => self.edit(Document::activate_at_end),
-                }
-            }
-            _ => return glib::Propagation::Proceed,
-        }
-        stop
-    }
-
-    /// Whether the cursor is on the field's first (`down` false) or last display line.
-    fn at_edge(&self, down: bool) -> bool {
-        let Some(view) = self.field.borrow().clone() else { return false };
-        let buffer = view.buffer();
-        let mut iter = buffer.iter_at_mark(&buffer.get_insert());
-        if down {
-            !view.forward_display_line(&mut iter) || iter.is_end()
-        } else {
-            !view.backward_display_line(&mut iter)
+    fn go(&self, by: isize) {
+        let n = self.found.borrow().len() as isize;
+        if n > 0 {
+            self.current.set((self.current.get() as isize + by).rem_euclid(n) as usize);
+            self.show_matches(true);
         }
     }
 
-    /// Types `text` over the field's selection.
-    fn replace_selection(&self, text: &str) {
-        let Some(view) = self.field.borrow().clone() else { return };
-        let buffer = view.buffer();
-        buffer.delete_selection(true, true);
-        buffer.insert_at_cursor(text);
-        let mark = buffer.get_insert();
-        view.scroll_mark_onscreen(&mark);
+    fn replace_one(&self) {
+        let Some((a, b)) = self.found.borrow().get(self.current.get()).copied() else { return };
+        let with = self.replace_entry.text().to_string();
+        let end = a + with.len();
+        self.view.apply(&Edit::replace(a, b, with, end));
+        self.search(true);
+    }
+
+    fn replace_all(&self) {
+        let found = self.found.borrow().clone();
+        let (Some(first), Some(last)) = (found.first(), found.last()) else { return };
+        let text = self.view.text();
+        let with = self.replace_entry.text().to_string();
+        let mut out = String::new();
+        let mut at = first.0;
+        for (a, b) in &found {
+            out.push_str(&text[at..*a]);
+            out.push_str(&with);
+            at = *b;
+        }
+        let end = first.0 + out.len();
+        self.view.apply(&Edit::replace(first.0, last.1, out, end));
+        self.count.set_text(&format!("{} replaced", found.len()));
     }
 }
 
-/// The field framed like the block it edits.
-fn frame_field(view: &sourceview5::View, kind: BlockKind) -> gtk::Widget {
-    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    frame.add_css_class("block-editing");
-    if matches!(kind, BlockKind::Quote | BlockKind::Alert) {
-        frame.add_css_class("quote");
-    }
-    frame.append(view);
-    frame.upcast()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Where a click at (`x`, `y`) in a block landed: the text of the label under it and the byte
-/// index of the clicked character in that text. `None` off text (a picture, code, a rule).
-fn click_offset(wrapper: &gtk::Widget, x: f64, y: f64) -> Option<(String, usize)> {
-    // Code is a text view that doesn't take clicks itself (see blocks.rs): find the character there.
-    if let Some(view) = wrapper.first_child().and_then(|c| c.downcast::<gtk::TextView>().ok()) {
-        let point = wrapper.compute_point(&view, &gtk::graphene::Point::new(x as f32, y as f32))?;
-        let (bx, by) = view.window_to_buffer_coords(gtk::TextWindowType::Widget, point.x() as i32, point.y() as i32);
-        let iter = view.iter_at_location(bx, by)?;
-        let buffer = view.buffer();
-        let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
-        return Some((text.clone(), byte_of(&text, iter.offset())));
-    }
-    let mut picked = wrapper.pick(x, y, gtk::PickFlags::DEFAULT);
-    let label = loop {
-        let w = picked?;
-        if let Ok(label) = w.clone().downcast::<gtk::Label>() {
-            break label;
+    #[test]
+    fn a_note_comes_back_as_it_was() {
+        for text in ["", "\n", "a", "a\n", "a\n\n\n", "a\r\nb\r\n", "a\r\nb\n", "# T\n\n\n\nx  \n \n"] {
+            assert_eq!(to_save(&shown(text), text), text, "{text:?}");
         }
-        if &w == wrapper {
-            return None;
-        }
-        picked = w.parent();
-    };
-    let point = wrapper.compute_point(&label, &gtk::graphene::Point::new(x as f32, y as f32))?;
-    let layout = label.layout();
-    let (ox, oy) = label.layout_offsets();
-    let px = ((point.x() as f64 - ox as f64) * pango::SCALE as f64) as i32;
-    let py = ((point.y() as f64 - oy as f64) * pango::SCALE as f64) as i32;
-    let (_, index, trailing) = layout.xy_to_index(px, py);
-    let text = layout.text().to_string();
-    let mut index = (index.max(0) as usize).min(text.len());
-    // A click on the right half of a character puts the cursor after it.
-    for _ in 0..trailing {
-        index += text[index..].chars().next().map_or(0, char::len_utf8);
     }
-    Some((text, index))
-}
 
-/// The byte offset of character `chars` of `text`.
-fn byte_of(text: &str, chars: i32) -> usize {
-    text.char_indices().nth(chars.max(0) as usize).map_or(text.len(), |(b, _)| b)
-}
-
-/// The character offset of byte `bytes` of `text`.
-fn char_of(text: &str, bytes: usize) -> usize {
-    text[..doc::floor(text, bytes)].chars().count()
+    #[test]
+    fn a_changed_note_ends_in_one_newline() {
+        assert_eq!(to_save("a\nb\n\n", "a\n"), "a\nb\n");
+        assert_eq!(to_save("a\nc", "a\r\nb\r\n"), "a\r\nc\r\n");
+    }
 }

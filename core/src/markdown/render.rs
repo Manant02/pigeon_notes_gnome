@@ -388,7 +388,7 @@ impl Reader {
     }
 }
 
-fn alert_name(kind: BlockQuoteKind) -> &'static str {
+pub(super) fn alert_name(kind: BlockQuoteKind) -> &'static str {
     match kind {
         BlockQuoteKind::Note => "Note",
         BlockQuoteKind::Tip => "Tip",
