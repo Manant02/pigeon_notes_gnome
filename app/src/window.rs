@@ -192,12 +192,14 @@ impl Window {
         note_header.set_title_widget(Some(&note_title));
         let toc_list = gtk::ListBox::new();
         toc_list.add_css_class("navigation-sidebar");
+        // On the list, as a scrolled window that never scrolls sideways ignores its minimum width.
+        toc_list.set_width_request(260);
         let toc_scroll = gtk::ScrolledWindow::builder()
             .child(&toc_list)
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_width(true)
             .propagate_natural_height(true)
             .max_content_height(500)
-            .min_content_width(260)
             .build();
         let toc_popover = gtk::Popover::new();
         toc_popover.set_child(Some(&toc_scroll));
