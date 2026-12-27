@@ -36,7 +36,8 @@ impl LiveView {
         let mut spots = Vec::new();
         let placed = self.imp().placed.borrow();
         let from = placed.partition_point(|p| p.start_char <= top_char).saturating_sub(1);
-        for p in &placed[from..] {
+        let mut in_view = from..placed.len();
+        for (i, p) in placed.iter().enumerate().skip(from) {
             let iter = |at: i32| buffer.iter_at_offset(p.start_char + at);
             let lines = |at: i32| {
                 let (y, h) = self.line_yrange(&iter(at));
@@ -44,10 +45,11 @@ impl LiveView {
             };
             let top = lines(0).0;
             if top > (view.y() + view.height()) as f32 {
+                in_view.end = i;
                 break;
             }
             if let Some(t) = &p.table {
-                t.move_to(self, left_edge as i32, top as i32);
+                t.move_to(self, left_edge as i32, top as i32 + p.room_above);
             }
             // Where the character at `at` is. Not `iter_location`: that counts hidden characters too.
             let place = |at: i32| {
@@ -56,11 +58,11 @@ impl LiveView {
             };
             for d in &p.decor {
                 match d {
-                    Decor::Card { from, to, left, space_below } => {
-                        let y = lines(*from).0;
+                    Decor::Card { from, to, left, top, bottom } => {
+                        let y = lines(*from).0 + *top as f32;
                         let (last, h) = lines(*to);
                         let x = left_edge + *left as f32;
-                        let area = rect(x, y, column - *left as f32, last + h - *space_below as f32 - y);
+                        let area = rect(x, y, column - *left as f32, last + h + *bottom as f32 - y);
                         let color = highlight::scheme()
                             .and_then(|s| s.style("text"))
                             .and_then(|s| s.background())
@@ -70,19 +72,20 @@ impl LiveView {
                         snapshot.append_color(&color, &area);
                         snapshot.pop();
                     }
-                    Decor::Language { at, name } => {
+                    Decor::Language { at, top, name } => {
                         let shown = if name.is_empty() { "Language…" } else { name };
                         let layout = self.small_text(shown);
                         let (w, h) = layout.pixel_size();
-                        let (x, y) = (left_edge + column - w as f32 - 10.0, lines(*at).0 + 4.0);
+                        let y = lines(*at).0 + *top as f32 + 4.0;
+                        let x = left_edge + column - w as f32 - 10.0;
                         self.put(snapshot, &layout, x, y, &alpha(&text, 0.5));
                         let area = rect(x - 6.0, y - 4.0, w as f32 + 12.0, h as f32 + 8.0);
                         spots.push((area, Spot::Language(p.start)));
                     }
-                    Decor::Bar { from, to, left, color, space_below } => {
-                        let y = lines(*from).0;
+                    Decor::Bar { from, to, left, color, top, bottom } => {
+                        let y = lines(*from).0 + *top as f32;
                         let (last, h) = lines(*to);
-                        let area = rect(left_edge + *left as f32, y, 3.0, last + h - *space_below as f32 - y);
+                        let area = rect(left_edge + *left as f32, y, 3.0, last + h + *bottom as f32 - y);
                         snapshot.append_color(&self.alert_color(color).unwrap_or(alpha(&text, 0.25)), &area);
                     }
                     Decor::Title { at, left, name } => {
@@ -119,13 +122,13 @@ impl LiveView {
                             }
                         }
                     }
-                    Decor::Rule { at } => {
-                        let area = rect(left_edge, lines(*at).0 + 8.0, column, 1.0);
+                    Decor::Rule { at, top } => {
+                        let area = rect(left_edge, lines(*at).0 + *top as f32 + 8.0, column, 1.0);
                         snapshot.append_color(&alpha(&text, 0.15), &area);
                     }
-                    Decor::Pictures { at, left, items, room } => {
+                    Decor::Pictures { at, left, items, below } => {
                         let (y, h) = lines(*at);
-                        let mut y = y + h - *room as f32 + 3.0;
+                        let mut y = y + h + *below as f32 + 3.0;
                         for (texture, w, h) in items {
                             let area = rect(left_edge + *left as f32, y, *w, *h);
                             snapshot.append_scaled_texture(texture, gsk::ScalingFilter::Trilinear, &area);
@@ -145,10 +148,10 @@ impl LiveView {
                         let area = rect(x - 1.5, (baseline - set.ascent).round(), set.width, set.height());
                         snapshot.append_scaled_texture(&set.texture, gsk::ScalingFilter::Trilinear, &area);
                     }
-                    Decor::Display { at, set, room, zoom } => {
+                    Decor::Display { at, set, below, zoom } => {
                         let (y, h) = lines(*at);
                         let (w, height) = (set.width * zoom, set.height() * zoom);
-                        let area = rect(left_edge + (column - w) / 2.0, y + h - *room as f32 + 6.0, w, height);
+                        let area = rect(left_edge + (column - w) / 2.0, y + h + *below as f32 + 6.0, w, height);
                         snapshot.append_scaled_texture(&set.texture, gsk::ScalingFilter::Trilinear, &area);
                     }
                     Decor::Level { at, level } => {
@@ -162,6 +165,11 @@ impl LiveView {
                         self.put(snapshot, &layout, left_edge - w as f32 - 6.0, y, &alpha(&text, 0.35));
                     }
                 }
+            }
+        }
+        for (_, p) in placed.iter().enumerate().filter(|(i, _)| !in_view.contains(i)) {
+            if let Some(t) = &p.table {
+                t.put_away(self);
             }
         }
         *self.imp().spots.borrow_mut() = spots;
@@ -219,6 +227,7 @@ impl LiveView {
 
     /// The offset of the character at a point of the widget, when there is one right there.
     pub(super) fn text_at(&self, x: f64, y: f64) -> Option<usize> {
+        self.measure();
         let (bx, by) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let iter = self.iter_at_location(bx, by)?;
         Some(self.byte_at(&iter))

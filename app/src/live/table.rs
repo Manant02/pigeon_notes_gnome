@@ -15,6 +15,9 @@ use pigeon_core::markdown::table::{self, Table};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
+/// Above anything that can be scrolled to: where tables are that aren't in view.
+const AWAY: i32 = -100_000;
+
 pub struct TableView {
     /// What lies over the text: the grid and its menu button.
     pub widget: gtk::Box,
@@ -84,7 +87,7 @@ impl TableView {
             cells: RefCell::default(),
             view: view.downgrade(),
             filling: Cell::new(false),
-            place: Cell::new((i32::MIN, 0)),
+            place: Cell::new((0, AWAY)),
             reserved: Cell::new(0),
             current: Cell::new((0, 0)),
         });
@@ -132,8 +135,15 @@ impl TableView {
         self.reserved.set(height);
     }
 
-    /// Puts the table where its place in the text is now.
-    pub fn move_to(&self, view: &LiveView, x: i32, y: i32) {
+    /// Out of sight, as its place in the text is not in view: that may have moved since, and the
+    /// table must not show up where it was before. One being edited stays.
+    pub fn put_away(&self, view: &LiveView) {
+        if !self.has_focus() {
+            self.put(view, 0, AWAY);
+        }
+    }
+
+    fn put(&self, view: &LiveView, x: i32, y: i32) {
         if self.place.replace((x, y)) != (x, y) {
             let (view, widget) = (view.downgrade(), self.widget.clone());
             after_frame(move || {
@@ -144,6 +154,11 @@ impl TableView {
                 }
             });
         }
+    }
+
+    /// Puts the table where its place in the text is now.
+    pub fn move_to(&self, view: &LiveView, x: i32, y: i32) {
+        self.put(view, x, y);
         // Its size is only certain once it is on screen.
         let height = self.fit(view.column());
         if height != self.reserved.get() {
@@ -522,12 +537,13 @@ impl LiveView {
     /// (`remove` does nothing), so frames are hidden and used again.
     fn take_frame(&self) -> gtk::Box {
         if let Some(frame) = self.imp().frames.borrow_mut().pop() {
+            self.move_overlay(&frame, 0, AWAY);
             frame.set_visible(true);
             return frame;
         }
         let frame = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         frame.add_css_class("table-frame");
-        self.add_overlay(&frame, 0, 0);
+        self.add_overlay(&frame, 0, AWAY);
         frame
     }
 

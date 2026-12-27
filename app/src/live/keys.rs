@@ -381,6 +381,7 @@ impl LiveView {
         let v = self.downgrade();
         buttons.connect_event(move |_, event| {
             if let Some(v) = v.upgrade() {
+                v.measure();
                 match event.event_type() {
                     gdk::EventType::ButtonPress => v.imp().pressed.set(true),
                     gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd => {

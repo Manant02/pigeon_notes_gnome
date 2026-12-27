@@ -40,17 +40,19 @@ pub struct Key {
 
 /// Something drawn at a place in the text. Offsets are characters from the start of the block.
 pub enum Decor {
-    /// The card behind code, from one line to another. The spaces are below the last line, part of
-    /// it but not of the card.
+    /// The card behind code, from one line to another. `top`: the space above the first line that
+    /// isn't the card's; `bottom`: how far it goes past the last one.
     Card {
         from: i32,
         to: i32,
         left: i32,
-        space_below: i32,
+        top: i32,
+        bottom: i32,
     },
     /// The language in the corner of the card.
     Language {
         at: i32,
+        top: i32,
         name: String,
     },
     Bar {
@@ -58,7 +60,8 @@ pub enum Decor {
         to: i32,
         left: i32,
         color: &'static str,
-        space_below: i32,
+        top: i32,
+        bottom: i32,
     },
     Mark {
         at: i32,
@@ -69,6 +72,7 @@ pub enum Decor {
     },
     Rule {
         at: i32,
+        top: i32,
     },
     /// The name of an alert, in place of its `[!NOTE]`.
     Title {
@@ -76,23 +80,24 @@ pub enum Decor {
         left: i32,
         name: &'static str,
     },
-    /// Pictures under a line, one below the other.
+    /// Pictures under a line, one below the other. `below`: where they start, from its lower edge.
     Pictures {
         at: i32,
         left: i32,
         items: Vec<(gdk::Texture, f32, f32)>,
-        room: i32,
+        below: i32,
     },
     /// A formula in running text.
     Inline {
         at: i32,
         set: Rc<Typeset>,
     },
-    /// A formula on lines of its own, below the line at `at`.
+    /// A formula on lines of its own. `below`: where its room starts, from the lower edge of the
+    /// line at `at`.
     Display {
         at: i32,
         set: Rc<Typeset>,
-        room: i32,
+        below: i32,
         zoom: f32,
     },
     /// The level of the heading the cursor is in, in the margin.
@@ -100,6 +105,18 @@ pub enum Decor {
         at: i32,
         level: u8,
     },
+}
+
+/// The room around a line.
+#[derive(Clone, Copy, Default)]
+struct Around {
+    /// Above it, for what is below the line before.
+    top: i32,
+    /// What it needs below, all in all and only the padding of the card it ends.
+    room: i32,
+    pad: i32,
+    /// How much of that room is part of the line itself, not of the next.
+    own: i32,
 }
 
 /// A block on screen.
@@ -114,6 +131,14 @@ pub struct Placed {
     pub shape: Rc<Shape>,
     pub decor: Vec<Decor>,
     pub table: Option<Rc<TableView>>,
+    /// Room above its first line that the block before asked for, and room it asks for itself.
+    ///
+    /// Space below a line is always given to the next line, as space above it: GTK takes a point
+    /// below a line's text for the end of the line *with* its hidden characters, counts them as
+    /// visible ones, gets into the lines after it and aborts. So only the last line of the note,
+    /// after which there is nothing to get into, may have space below.
+    pub room_above: i32,
+    pub room_below: i32,
 }
 
 impl Placed {
@@ -224,6 +249,8 @@ impl LiveView {
                     shape: s,
                     decor: Vec::new(),
                     table: None,
+                    room_above: 0,
+                    room_below: 0,
                 });
             }
             *shapes = used;
@@ -252,18 +279,28 @@ impl LiveView {
 
         let changed_until = wanted.len() - tail;
         let ends: Vec<usize> = wanted.iter().skip(1).map(|w| w.start).chain([text.len()]).collect();
+        let mut room = placed.last().map_or(0, |p| p.room_below);
         for (i, mut p) in wanted.drain(head..changed_until).enumerate() {
             let (start, end) = (p.start, ends[head + i]);
+            p.room_above = room;
             if p.kind == BlockKind::Table {
                 let i = tables.iter().position(|t| t.source() == p.key.source);
                 p.table = i.map(|i| tables.remove(i)).or_else(|| TableView::new(self, &p.key.source));
             }
             self.tag(&mut p, &text[start..end], &tags);
             self.tag_found(&tags, start, end);
+            room = p.room_below;
             placed.push(p);
         }
-        for (mut p, w) in kept_below.into_iter().zip(&wanted[head..]) {
+        for (i, (mut p, w)) in kept_below.into_iter().zip(&wanted[head..]).enumerate() {
             (p.start, p.start_char) = (w.start, w.start_char);
+            if p.room_above != room {
+                let (start, end) = (p.start, ends[changed_until + i]);
+                p.room_above = room;
+                self.tag(&mut p, &text[start..end], &tags);
+                self.tag_found(&tags, start, end);
+            }
+            room = p.room_below;
             placed.push(p);
         }
         *imp.placed.borrow_mut() = placed;
@@ -272,6 +309,7 @@ impl LiveView {
         }
         imp.spots.borrow_mut().clear();
         imp.repaint.set(true);
+        imp.unmeasured.set(true);
         self.queue_draw();
     }
 
@@ -312,13 +350,20 @@ impl LiveView {
         let shape = p.shape.clone();
         let source = p.key.source.as_str();
         let end = source.len();
-        // The space below: the blank line when there is one, else some room below the last line.
-        let no_gap = !p.key.last && p.key.separator.is_none();
-        let space_below = if no_gap { SPACE } else { 0 };
-        if p.key.separator.is_some() {
-            let gap = Para { thin: true, above: SPACE - 2, ..Default::default() };
-            apply(&tags.para(gap), end + 1, text.len());
-        }
+        // The space below: the blank line when there is one, else some room above the next block.
+        // `room`: what the block's last line needs below it.
+        let separated = p.key.separator.is_some();
+        let at_end = p.key.last && !separated;
+        let finish = |room: i32| -> i32 {
+            if separated {
+                let gap = Para { thin: true, above: SPACE - 2, ..Default::default() };
+                let first = text[end + 1..].find('\n').map_or(text.len(), |n| end + 1 + n + 1);
+                apply(&tags.para(Para { above: gap.above + room, ..gap }), end + 1, first);
+                apply(&tags.para(gap), first, text.len());
+            }
+            if separated || at_end { 0 } else { room + SPACE }
+        };
+        let above = p.room_above;
 
         let pictures_at = shape.hidden.len();
         let formulas_at = pictures_at + shape.pictures.len();
@@ -342,18 +387,21 @@ impl LiveView {
         match p.kind {
             BlockKind::Table if p.table.is_some() => {
                 let height = p.table.as_ref().unwrap().fit(self.column());
-                let para = Para { thin: true, below: height + space_below, ..Default::default() };
+                let para = Para { thin: true, above: above + height, ..Default::default() };
                 apply(&tags.para(para), 0, end + 1);
                 replace_all(0, end);
                 p.table.as_ref().unwrap().reserve(height);
                 p.decor = decor;
+                p.room_below = finish(0);
                 return;
             }
             BlockKind::Hr if !p.key.inside => {
-                let para = Para { thin: true, above: 8, below: 8 + space_below, ..Default::default() };
+                let below = if at_end { 8 } else { 0 };
+                let para = Para { thin: true, above: above + 8, below, ..Default::default() };
                 apply(&tags.para(para), 0, end + 1);
                 replace_all(0, end);
-                p.decor = vec![Decor::Rule { at: 0 }];
+                p.decor = vec![Decor::Rule { at: 0, top: above }];
+                p.room_below = finish(8);
                 return;
             }
             BlockKind::Math if !p.key.inside => {
@@ -361,7 +409,7 @@ impl LiveView {
                 if let Some(set) = tex::typeset(latex, true, size, &color) {
                     let zoom = (self.column() as f32 / set.width).min(1.0);
                     let room = (set.height() * zoom).ceil() as i32 + 12;
-                    let para = Para { thin: true, below: room + space_below, ..Default::default() };
+                    let para = Para { thin: true, above: above + room, ..Default::default() };
                     apply(&tags.para(para), 0, end + 1);
                     // The place the cursor goes to when it comes by.
                     let at = shape.lines.iter().find(|l| l.role != Role::Fence && l.end > l.content);
@@ -369,7 +417,8 @@ impl LiveView {
                     hide(0, at);
                     replace_all(at, end);
                     hide(end, end + usize::from(source[at..].contains('\n')));
-                    p.decor = vec![Decor::Display { at: char_of(at), set, room: room + space_below, zoom }];
+                    p.decor = vec![Decor::Display { at: char_of(at), set, below: -room, zoom }];
+                    p.room_below = finish(0);
                     return;
                 }
             }
@@ -380,6 +429,10 @@ impl LiveView {
         let last_shown = shape.lines.iter().rposition(|l| l.role != Role::Fence).unwrap_or(0);
         let first_shown = shape.lines.iter().position(|l| l.role != Role::Fence).unwrap_or(0);
         let boxed = |r: Role| matches!(r, Role::Code | Role::Math);
+        // What the line before needs below it.
+        let mut room = above;
+        let mut around = vec![Around::default(); shape.lines.len()];
+        let mut paras = vec![Para::default(); shape.lines.len()];
         for (i, l) in shape.lines.iter().enumerate() {
             let line_end = (l.end + 1).min(text.len());
             if l.role == Role::Fence {
@@ -390,13 +443,15 @@ impl LiveView {
             if l.role == Role::Gap {
                 // Between list items: half the space that is between blocks.
                 para.thin = true;
-                para.above = 4;
+                para.above = 4 + std::mem::take(&mut room);
                 para.left = 0;
                 apply(&tags.para(para), l.start, line_end);
                 continue;
             }
+            around[i].top = room;
+            para.above = std::mem::take(&mut room);
             if i > first_shown && l.mark.is_some() {
-                para.above = 4;
+                para.above += 4;
             }
             if shape.styles.iter().any(|s| matches!(s.style, Style::Heading(_)) && s.start == l.content) && !p.key.first
             {
@@ -410,15 +465,15 @@ impl LiveView {
                     para.above += CODE_PAD;
                 }
                 if shape.lines.get(i + 1).is_none_or(|n| !boxed(n.role)) {
-                    para.below += CODE_PAD;
+                    around[i].pad = CODE_PAD;
                 }
             }
             if l.role == Role::Raw {
                 para.mono = true;
             }
-            if i == last_shown {
-                para.below += space_below;
-            }
+            room = around[i].pad;
+            // Only the note's last line has the room below itself.
+            let own = at_end && i == last_shown;
 
             // Pictures go below the line that links them.
             let mut items = Vec::new();
@@ -432,21 +487,34 @@ impl LiveView {
                     replace_all(pic.start, pic.end);
                 }
             }
+            let mut pictures = None;
             if !items.is_empty() {
-                let room = items.iter().map(|i| i.2.ceil() as i32 + 6).sum::<i32>() + para.below;
-                para.below = room;
-                decor.push(Decor::Pictures { at: char_of(l.start), left: para.left, items, room });
+                room += items.iter().map(|i| i.2.ceil() as i32 + 6).sum::<i32>();
+                pictures = Some(items);
             }
             // The finished formula stays in view below its source while that is edited.
+            let mut formula = None;
             if p.kind == BlockKind::Math
                 && i == last_shown
                 && let Some(set) = tex::typeset(&shape.formulas[0].latex, true, size, &color)
             {
                 let zoom = (self.column() as f32 / set.width).min(1.0);
-                let room = (set.height() * zoom).ceil() as i32 + 12;
-                para.below += room;
-                decor.push(Decor::Display { at: char_of(l.start), set, room: room + space_below, zoom });
+                room += (set.height() * zoom).ceil() as i32 + 12;
+                formula = Some((set, zoom));
             }
+            around[i].room = room;
+            if own {
+                para.below = room;
+                around[i].own = room;
+            }
+            let at = char_of(l.start);
+            if let Some(items) = pictures {
+                decor.push(Decor::Pictures { at, left: para.left, items, below: -around[i].own });
+            }
+            if let Some((set, zoom)) = formula {
+                decor.push(Decor::Display { at, set, below: around[i].pad - around[i].own, zoom });
+            }
+            paras[i] = para;
             apply(&tags.para(para), l.start, line_end);
 
             if let Some(mark) = l.mark {
@@ -455,7 +523,8 @@ impl LiveView {
                 decor.push(Decor::Mark { at, marker: mark.marker, depth: l.depth, left, task: mark.task });
             }
         }
-        self.cards(p, &shape, &char_of, space_below, &mut decor);
+        let room_below = finish(room);
+        self.cards(p, &shape, &char_of, &around, &mut decor);
 
         // Words: styles first, then what hides.
         for s in &shape.styles {
@@ -517,9 +586,8 @@ impl LiveView {
             let ghost = Ghost { width: set.width.ceil() as i32 - 3 - sign, size: ghost_size, rise };
             buffer.remove_all_tags(&iter(f.start), &iter(f.start + 1));
             // The line's own layout again, which went with the other tags.
-            if let Some(l) = shape.line_at(f.start).filter(|l| l.start == f.start) {
-                let para = Para { left: left_of(l), below: if no_gap { SPACE } else { 0 }, ..Default::default() };
-                apply(&tags.para(para), f.start, f.start + 1);
+            if let Some(i) = shape.lines.iter().position(|l| l.start == f.start) {
+                apply(&tags.para(paras[i]), f.start, f.start + 1);
             }
             apply(&tags.ghost(ghost), f.start, f.start + 1);
             hide(f.start + 1, f.end);
@@ -527,6 +595,7 @@ impl LiveView {
         }
         self.color_code(p, &shape, source, tags, &char_of);
         p.decor = decor;
+        p.room_below = room_below;
     }
 
     /// The size and rise of a font that reaches as far up and down as a formula, so that its line
@@ -552,10 +621,15 @@ impl LiveView {
     }
 
     /// The cards behind code and the bars beside quotes.
-    fn cards(&self, p: &Placed, shape: &Shape, char_of: &dyn Fn(usize) -> i32, space: i32, out: &mut Vec<Decor>) {
+    fn cards(
+        &self,
+        p: &Placed,
+        shape: &Shape,
+        char_of: &dyn Fn(usize) -> i32,
+        around: &[Around],
+        out: &mut Vec<Decor>,
+    ) {
         let lines = &shape.lines;
-        let last_shown = lines.iter().rposition(|l| l.role != Role::Fence).unwrap_or(0);
-        let below = |i: usize| if i == last_shown { space } else { 0 };
         let mut i = 0;
         while i < lines.len() {
             if !matches!(lines[i].role, Role::Code | Role::Math) {
@@ -566,18 +640,18 @@ impl LiveView {
             while i + 1 < lines.len() && matches!(lines[i + 1].role, Role::Code | Role::Math) {
                 i += 1;
             }
-            // The formula shown below its source isn't on the card.
-            let room =
-                out.iter().map(|d| if let Decor::Display { room, .. } = d { *room - space } else { 0 }).sum::<i32>();
+            let top = around[from].top;
             out.push(Decor::Card {
                 from: char_of(lines[from].start),
                 to: char_of(lines[i].start),
                 left: left_of(&lines[from]),
-                space_below: below(i) + room,
+                top,
+                // A formula shown below its source isn't on the card.
+                bottom: around[i].pad - around[i].own,
             });
             let name = shape.language.clone().unwrap_or_default();
             if lines[from].role == Role::Code && shape.language.is_some() && (p.key.inside || !name.is_empty()) {
-                out.push(Decor::Language { at: char_of(lines[from].start), name });
+                out.push(Decor::Language { at: char_of(lines[from].start), top, name });
             }
             i += 1;
         }
@@ -601,13 +675,19 @@ impl LiveView {
                 while i + 1 < lines.len() && shown(&lines[i + 1]) {
                     i += 1;
                 }
-                out.push(Decor::Bar {
-                    from: char_of(lines[from].start),
-                    to: char_of(lines[i].start),
-                    left: (level as i32 - 1) * QUOTE,
-                    color,
-                    space_below: below(i),
-                });
+                // The lines of a fence in it don't show.
+                let mut seen = (from..=i).filter(|n| lines[*n].role != Role::Fence);
+                if let Some(first) = seen.next() {
+                    let last = seen.next_back().unwrap_or(first);
+                    out.push(Decor::Bar {
+                        from: char_of(lines[first].start),
+                        to: char_of(lines[last].start),
+                        left: (level as i32 - 1) * QUOTE,
+                        color,
+                        top: around[first].top,
+                        bottom: around[last].room - around[last].own,
+                    });
+                }
                 i += 1;
             }
         }

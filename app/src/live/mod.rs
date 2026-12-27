@@ -121,6 +121,8 @@ mod imp {
         /// The looks changed since the last frame. `flip` changes with every such frame, see
         /// `paint_below`.
         pub(super) repaint: Cell<bool>,
+        /// The text or its looks changed, and GTK may not have measured the lines again yet.
+        pub(super) unmeasured: Cell<bool>,
         pub(super) flip: Cell<bool>,
         /// Frames of tables that are gone, for the next ones.
         pub(super) frames: RefCell<Vec<gtk::Box>>,
@@ -228,6 +230,7 @@ impl LiveView {
         let v = self.downgrade();
         buffer.connect_insert_text(move |_, at, text| {
             if let Some(v) = v.upgrade() {
+                v.imp().unmeasured.set(true);
                 let (p, n) = (at.offset(), text.chars().count() as i32);
                 v.imp().dirty.set(Some(match v.imp().dirty.get() {
                     Some((lo, hi)) => (lo.min(p), if p <= hi { hi + n } else { p + n }),
@@ -238,6 +241,7 @@ impl LiveView {
         let v = self.downgrade();
         buffer.connect_delete_range(move |_, a, b| {
             if let Some(v) = v.upgrade() {
+                v.imp().unmeasured.set(true);
                 let (a, b) = (a.offset().min(b.offset()), a.offset().max(b.offset()));
                 let (lo, hi) = v.imp().dirty.get().unwrap_or((a, a));
                 v.imp().dirty.set(Some((lo.min(a), hi.max(b) - (b - a))));
@@ -438,6 +442,19 @@ impl LiveView {
 
     fn byte_at(&self, iter: &gtk::TextIter) -> usize {
         self.imp().lines.borrow().to_byte(&self.text(), iter.offset())
+    }
+
+    /// Has GTK measure the lines in view, when it hasn't since the last change. With the heights
+    /// they had before it may take a point for one below a line's text, and abort: see
+    /// `Placed::room_below`. It does so by itself before the next frame, but a pointer event may
+    /// come first.
+    fn measure(&self) {
+        if self.imp().unmeasured.take()
+            && let Some(scroll) = self.vadjustment()
+        {
+            // The one public way to have it done at once; nothing scrolls.
+            scroll.emit_by_name::<()>("value-changed", &[]);
+        }
     }
 
     fn read_selection(&self) -> (usize, usize) {
