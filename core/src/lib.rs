@@ -13,6 +13,7 @@ pub mod library;
 pub mod live;
 pub mod markdown;
 pub mod note_text;
+pub mod page_prefs;
 pub mod paths;
 pub mod store;
 pub mod update;

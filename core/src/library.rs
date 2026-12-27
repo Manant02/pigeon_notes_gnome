@@ -3,7 +3,7 @@
 //! the folder is kept in sync by the Nextcloud desktop client, so the files on disk are the truth.
 
 use crate::note_text;
-use crate::paths::{self, PAGES_DIR, TAGS_DIR};
+use crate::paths::{self, ARCHIVE_DIR, PAGES_DIR, TAGS_DIR};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -73,7 +73,7 @@ pub struct Library {
 }
 
 /// The three tiers of the notes tree. Anything else in the tree is left alone and not shown.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Structure {
     /// Short-term notes in the root, newest first.
     pub quick: Vec<Note>,
@@ -82,6 +82,8 @@ pub struct Structure {
     pub tags: Vec<String>,
     /// Every note under `Tags/`, tagged or not, newest first.
     pub tagged: Vec<Note>,
+    /// Archived notes, newest first.
+    pub archived: Vec<Note>,
 }
 
 impl Library {
@@ -124,6 +126,7 @@ impl Library {
                 .filter(|n| n.parent() == TAGS_DIR || paths::parent(n.parent()) == TAGS_DIR)
                 .cloned()
                 .collect(),
+            archived: notes.iter().filter(|n| n.parent() == ARCHIVE_DIR).cloned().collect(),
         }
     }
 

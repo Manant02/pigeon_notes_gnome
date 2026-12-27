@@ -3,16 +3,19 @@
 //! Nextcloud client or another editor) is picked up by a file watcher and shown.
 
 use crate::editor::Editor;
+use crate::home::{self, Event, Home};
 use crate::live::{self, LiveView};
+use crate::manage::set_accent;
 use crate::settings::Settings;
 use crate::update;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use pigeon_core::folder_tree::{self, TreeItem};
-use pigeon_core::library::{Library, Note, Page};
+use pigeon_core::library::{Library, Note, Page, Structure};
 use pigeon_core::markdown::{blocks as md, toc};
 use pigeon_core::note_text;
-use pigeon_core::paths::{self, PAGES_DIR, TAGS_DIR};
+use pigeon_core::page_prefs::PagePrefs;
+use pigeon_core::paths::{self, ARCHIVE_DIR, PAGES_DIR, TAGS_DIR};
 use pigeon_core::store::Store;
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -25,9 +28,10 @@ use std::time::Duration;
 /// The body of a window action.
 type WinAction = Box<dyn Fn(&Rc<Window>)>;
 
-/// What the middle column shows.
+/// What is selected in the sidebar: the Home tab, or what the middle column shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Source {
+pub(crate) enum Source {
+    Home,
     Quick,
     AllTagged,
     Untagged,
@@ -36,6 +40,7 @@ enum Source {
     Page(String),
     /// A page folder (`Pages/Name`); the folder on screen may be one inside it.
     Folder(String),
+    Archive,
 }
 
 /// What activating a row of the note list does.
@@ -61,6 +66,9 @@ pub struct Window {
     pub window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
     main_stack: gtk::Stack,
+    /// The Home tab, or the list of notes with the open note beside it.
+    content: gtk::Stack,
+    home: Rc<Home>,
     outer: adw::NavigationSplitView,
     inner: adw::NavigationSplitView,
     sidebar: gtk::ListBox,
@@ -86,6 +94,7 @@ pub struct Window {
 
     store: RefCell<Option<Store>>,
     library: RefCell<Library>,
+    prefs: RefCell<PagePrefs>,
     source: RefCell<Source>,
     folder: RefCell<Option<String>>,
     expanded: RefCell<HashSet<String>>,
@@ -112,12 +121,17 @@ pub struct Window {
 
 impl Window {
     pub fn new(app: &adw::Application) -> Rc<Window> {
+        // What calls back into the window, which exists only once its parts do.
+        let back: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
+
         // Sidebar: the tiers.
         let sidebar = gtk::ListBox::new();
         sidebar.add_css_class("navigation-sidebar");
         let sidebar_header = adw::HeaderBar::new();
         let menu = gio::Menu::new();
         menu.append(Some("New Note"), Some("win.new-note"));
+        menu.append(Some("New Page…"), Some("win.new-page"));
+        menu.append(Some("New Tag…"), Some("win.new-tag"));
         menu.append(Some("Choose Notes Folder…"), Some("win.choose-folder"));
         menu.append(Some("Check for Updates"), Some("win.check-updates"));
         menu.append(Some("About Pigeon Notes"), Some("app.about"));
@@ -189,15 +203,15 @@ impl Window {
             .icon_name("document-edit-symbolic")
             .tooltip_text("Edit Markdown (Ctrl+E)")
             .build();
-        let note_menu = gio::Menu::new();
-        note_menu.append(Some("Open in Text Editor"), Some("win.open-external"));
-        note_menu.append(Some("Show in Files"), Some("win.show-in-files"));
-        note_menu.append(Some("Move to Trash"), Some("win.delete-note"));
-        let note_menu_button = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .menu_model(&note_menu)
-            .tooltip_text("Note Menu")
-            .build();
+        let note_menu_button =
+            gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("Note Menu").build();
+        // Made when it is opened: the tags and pages in it come and go.
+        let b = back.clone();
+        note_menu_button.set_create_popup_func(move |button| {
+            if let Some(w) = b.borrow().upgrade() {
+                button.set_menu_model(Some(&w.open_note_menu()));
+            }
+        });
         let format_button = gtk::MenuButton::builder()
             .icon_name("format-text-rich-symbolic")
             .menu_model(&LiveView::menu())
@@ -208,8 +222,6 @@ impl Window {
         note_header.pack_end(&toc_button);
         note_header.pack_end(&source_toggle);
 
-        // The editor calls back into the window, which exists only once the editor does.
-        let back: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
         let b = back.clone();
         let on_link: Rc<dyn Fn(&str)> = Rc::new(move |uri: &str| {
             if let Some(w) = b.borrow().upgrade() {
@@ -270,7 +282,16 @@ impl Window {
         inner.set_min_sidebar_width(260.0);
         inner.set_max_sidebar_width(400.0);
         inner.set_sidebar_width_fraction(0.38);
-        let inner_page = adw::NavigationPage::new(&inner, "Notes");
+        let b = back.clone();
+        let home = Home::new(Rc::new(move |event| {
+            if let Some(w) = b.borrow().upgrade() {
+                w.home_event(event);
+            }
+        }));
+        let content = gtk::Stack::new();
+        content.add_named(&home.widget, Some("home"));
+        content.add_named(&inner, Some("notes"));
+        let inner_page = adw::NavigationPage::new(&content, "Notes");
         let outer = adw::NavigationSplitView::new();
         outer.set_sidebar(Some(&sidebar_page));
         outer.set_content(Some(&inner_page));
@@ -299,12 +320,12 @@ impl Window {
         main_stack.add_named(&welcome_view, Some("welcome"));
         main_stack.add_named(&outer, Some("notes"));
         let banner = adw::Banner::new("");
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&banner);
-        content.append(&main_stack);
+        let whole = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        whole.append(&banner);
+        whole.append(&main_stack);
         main_stack.set_vexpand(true);
         let toasts = adw::ToastOverlay::new();
-        toasts.set_child(Some(&content));
+        toasts.set_child(Some(&whole));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -327,6 +348,8 @@ impl Window {
             window,
             toasts,
             main_stack,
+            content,
+            home,
             outer,
             inner,
             sidebar,
@@ -350,7 +373,8 @@ impl Window {
             note_actions: vec![toc_button.upcast(), note_menu_button.upcast(), format_button.upcast()],
             store: RefCell::default(),
             library: RefCell::default(),
-            source: RefCell::new(Source::Quick),
+            prefs: RefCell::default(),
+            source: RefCell::new(Source::Home),
             folder: RefCell::default(),
             expanded: RefCell::default(),
             watcher: RefCell::default(),
@@ -368,6 +392,7 @@ impl Window {
         *back.borrow_mut() = Rc::downgrade(&win);
         win.connect_signals();
         win.add_actions();
+        win.add_manage_actions();
         win.show_note_widgets(false);
 
         let settings = Settings::load();
@@ -446,6 +471,9 @@ impl Window {
         let buffers = self.source_buffer.clone();
         adw::StyleManager::default().connect_dark_notify(move |_| buffers.set_style_scheme(live::scheme().as_ref()));
 
+        let h = self.home.clone();
+        self.window.connect_current_breakpoint_notify(move |w| h.set_narrow(w.current_breakpoint().is_some()));
+
         let w = self.clone();
         self.window.connect_close_request(move |_| {
             w.close_note();
@@ -473,7 +501,17 @@ impl Window {
         self.window.add_action(&format);
         action("choose-folder", Box::new(|w| w.choose_folder()));
         action("new-note", Box::new(|w| w.new_note()));
-        action("delete-note", Box::new(|w| w.delete_note()));
+        action("new-page", Box::new(|w| w.new_page()));
+        action("new-tag", Box::new(|w| w.new_folder(TAGS_DIR, None)));
+        action("home", Box::new(|w| w.set_source(Source::Home)));
+        action(
+            "delete-note",
+            Box::new(|w| {
+                if let Some(path) = w.open_path() {
+                    w.ask_delete(&path);
+                }
+            }),
+        );
         action(
             "toggle-source",
             Box::new(|w| {
@@ -538,6 +576,10 @@ impl Window {
     }
 
     fn search_notes(&self) {
+        if self.source() == Source::Home {
+            self.home.start_search();
+            return;
+        }
         self.search_bar.set_search_mode(true);
         self.search.grab_focus();
     }
@@ -567,7 +609,9 @@ impl Window {
         self.watch(&dir);
         self.main_stack.set_visible_child_name("notes");
         self.refresh();
-        self.select_source(Source::Quick);
+        self.set_source(Source::Home);
+        // On a narrow window: Home itself, not the sidebar.
+        self.outer.set_show_content(true);
     }
 
     /// Watches the notes folder and refreshes shortly after anything in it changes.
@@ -607,7 +651,7 @@ impl Window {
     }
 
     /// Reads the folder again and updates everything shown.
-    fn refresh(self: &Rc<Self>) {
+    pub(crate) fn refresh(self: &Rc<Self>) {
         let Some(root) = self.store.borrow().as_ref().map(|s| s.root.clone()) else { return };
         let scanned = {
             let previous = self.library.borrow();
@@ -620,9 +664,136 @@ impl Window {
                 return;
             }
         }
+        if let Some(store) = self.store() {
+            *self.prefs.borrow_mut() = PagePrefs::load(&store);
+        }
         self.rebuild_sidebar();
         self.rebuild_list();
+        self.home.update(self.structure(), self.prefs(), self.library.borrow().notes.clone());
         self.reload_open_note();
+    }
+
+    // ---- What the other parts of the window need -------------------------------------------------
+
+    pub(crate) fn store(&self) -> Option<Store> {
+        self.store.borrow().clone()
+    }
+
+    pub(crate) fn library(&self) -> std::cell::Ref<'_, Library> {
+        self.library.borrow()
+    }
+
+    pub(crate) fn prefs(&self) -> PagePrefs {
+        self.prefs.borrow().clone()
+    }
+
+    /// The tiers, the pages in the order chosen for them.
+    pub(crate) fn structure(&self) -> Structure {
+        let mut s = self.library.borrow().structure();
+        self.prefs.borrow().sort(&mut s.pages);
+        s
+    }
+
+    pub(crate) fn source(&self) -> Source {
+        self.source.borrow().clone()
+    }
+
+    pub(crate) fn open_path(&self) -> Option<String> {
+        self.open.borrow().as_ref().map(|o| o.path.clone())
+    }
+
+    /// Closes the open note without tidying up its name, before it is deleted.
+    pub(crate) fn let_go_of_note(self: &Rc<Self>) {
+        self.save_now();
+        self.open.borrow_mut().take();
+        self.show_note_widgets(false);
+    }
+
+    /// Where a note belongs in the sidebar.
+    fn source_of(path: &str) -> Source {
+        let parent = paths::parent(path);
+        if parent == PAGES_DIR {
+            return Source::Page(path.to_string());
+        }
+        if parent == ARCHIVE_DIR {
+            return Source::Archive;
+        }
+        if parent == TAGS_DIR {
+            return Source::Untagged;
+        }
+        if let Some(tag) = paths::tag_of(path) {
+            return Source::Tag(tag.to_string());
+        }
+        match parent.strip_prefix(&format!("{PAGES_DIR}/")) {
+            Some(inside) => Source::Folder(format!("{PAGES_DIR}/{}", inside.split('/').next().unwrap_or(inside))),
+            None => Source::Quick,
+        }
+    }
+
+    /// Opens a note along with the list it is in.
+    pub(crate) fn open_from(self: &Rc<Self>, path: &str) {
+        self.set_source(Self::source_of(path));
+        if let Source::Folder(_) = self.source() {
+            *self.folder.borrow_mut() = Some(paths::parent(path).to_string());
+            self.rebuild_list();
+        }
+        self.open_note(path, false);
+        self.outer.set_show_content(true);
+        self.editor.focus(false);
+    }
+
+    pub(crate) fn focus_end(&self) {
+        self.editor.focus(true);
+    }
+
+    /// Selects a source as if it were clicked in the sidebar.
+    pub(crate) fn set_source(self: &Rc<Self>, source: Source) {
+        self.select_source(source);
+        self.rebuild_sidebar();
+    }
+
+    /// After a folder got another name: keeps showing it.
+    pub(crate) fn folder_renamed(&self, from: &str, to: &str) {
+        let moved = |p: &str| match p.strip_prefix(from) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{to}{rest}"),
+            _ => p.to_string(),
+        };
+        let source = match self.source() {
+            Source::Folder(p) => Source::Folder(moved(&p)),
+            Source::Tag(t) => Source::Tag(paths::name(&moved(&format!("{TAGS_DIR}/{t}"))).to_string()),
+            s => s,
+        };
+        *self.source.borrow_mut() = source;
+        let folder = self.folder.borrow().as_deref().map(moved);
+        *self.folder.borrow_mut() = folder;
+        let expanded = self.expanded.borrow().iter().map(|p| moved(p)).collect();
+        *self.expanded.borrow_mut() = expanded;
+    }
+
+    fn home_event(self: &Rc<Self>, event: Event) {
+        match event {
+            Event::Open(path) => self.open_from(&path),
+            Event::OpenFolder(path) => self.set_source(Source::Folder(path)),
+            Event::NoteMenu(path, at, x, y) => self.show_menu(&self.note_menu(&path), &at, x, y),
+            Event::PageMenu(path, at, x, y) => self.show_page_menu(&path, &at, x, y),
+            Event::TagMenu(tag, at, x, y) => self.show_tag_menu(&tag, &at, x, y),
+            Event::NewPage => self.new_page(),
+            Event::NewTag => self.new_folder(TAGS_DIR, None),
+            Event::PlacePage(page, before) => {
+                let w = self.clone();
+                // Rebuilds the tiles, one of which is still being dragged.
+                glib::idle_add_local_once(move || w.place_page(&page, before.as_deref()));
+            }
+            Event::TagNote(path, tag) => {
+                self.move_later(path, tag.map_or(TAGS_DIR.to_string(), |t| format!("{TAGS_DIR}/{t}")))
+            }
+        }
+    }
+
+    /// Moves a note that was dropped, once the drag is over.
+    fn move_later(self: &Rc<Self>, path: String, to: String) {
+        let w = self.clone();
+        glib::idle_add_local_once(move || w.move_note(&path, &to));
     }
 
     // ---- Sidebar -----------------------------------------------------------------------------
@@ -632,36 +803,68 @@ impl Window {
         while let Some(child) = self.sidebar.first_child() {
             self.sidebar.remove(&child);
         }
-        let lib = self.library.borrow();
-        let s = lib.structure();
+        let s = self.structure();
+        let prefs = self.prefs();
         let untagged = s.tagged.iter().filter(|n| n.parent() == TAGS_DIR).count();
         let mut sources = Vec::new();
         let mut add = |row: gtk::ListBoxRow, source: Option<Source>| {
             self.sidebar.append(&row);
             sources.push(source);
         };
-        add(sidebar_row("document-edit-symbolic", "Quick Notes", Some(s.quick.len())), Some(Source::Quick));
+        // Notes can be dropped on the rows of folders.
+        let takes = |row: &gtk::ListBoxRow, folder: &str| {
+            let (w, folder) = (self.clone(), folder.to_string());
+            home::droppable(row, "note", move |path| w.move_later(path, folder.clone()));
+        };
+        add(sidebar_row("go-home-symbolic", "Home", None), Some(Source::Home));
+        let row = sidebar_row("document-edit-symbolic", "Quick Notes", Some(s.quick.len()));
+        takes(&row, "");
+        add(row, Some(Source::Quick));
         add(heading_row("Tags"), None);
         add(sidebar_row("view-list-symbolic", "All Tagged", Some(s.tagged.len())), Some(Source::AllTagged));
-        add(sidebar_row("text-x-generic-symbolic", "Untagged", Some(untagged)), Some(Source::Untagged));
+        let row = sidebar_row("text-x-generic-symbolic", "Untagged", Some(untagged));
+        takes(&row, TAGS_DIR);
+        add(row, Some(Source::Untagged));
         for tag in &s.tags {
             let count = s.tagged.iter().filter(|n| paths::tag_of(&n.path) == Some(tag)).count();
-            add(sidebar_row("", &format!("# {tag}"), Some(count)), Some(Source::Tag(tag.clone())));
+            let row = sidebar_row("", &format!("# {tag}"), Some(count));
+            takes(&row, &format!("{TAGS_DIR}/{tag}"));
+            let (w, t) = (self.clone(), tag.clone());
+            home::on_menu(&row, move |at, x, y| w.show_tag_menu(&t, &at, x, y));
+            add(row, Some(Source::Tag(tag.clone())));
         }
         add(heading_row("Pages"), None);
         for page in &s.pages {
-            match page {
-                Page::Single(n) => add(
-                    sidebar_row("x-office-document-symbolic", &page.name(), None),
-                    Some(Source::Page(n.path.clone())),
-                ),
-                Page::Folder { path, notes } => add(
-                    sidebar_row("folder-symbolic", &page.name(), Some(notes.len())),
-                    Some(Source::Folder(path.clone())),
-                ),
+            let (row, source) = match page {
+                Page::Single(n) => {
+                    let row = sidebar_row("x-office-document-symbolic", &page.name(), None);
+                    (row, Source::Page(n.path.clone()))
+                }
+                Page::Folder { path, notes } => {
+                    let row = sidebar_row("folder-symbolic", &page.name(), Some(notes.len()));
+                    takes(&row, path);
+                    (row, Source::Folder(path.clone()))
+                }
+            };
+            let path = page.path().to_string();
+            if let Some(icon) = row.child().and_then(|b| b.first_child()) {
+                set_accent(&icon, prefs.accent(&path));
             }
+            home::draggable(&row, "page", &path);
+            let (w, before) = (self.clone(), path.clone());
+            home::droppable(&row, "page", move |dragged| {
+                w.home_event(Event::PlacePage(dragged, Some(before.clone())));
+            });
+            let w = self.clone();
+            home::on_menu(&row, move |at, x, y| w.show_page_menu(&path, &at, x, y));
+            add(row, Some(source));
         }
-        drop(lib);
+        if !s.archived.is_empty() {
+            add(heading_row(""), None);
+            let row = sidebar_row("user-trash-symbolic", "Archive", Some(s.archived.len()));
+            takes(&row, ARCHIVE_DIR);
+            add(row, Some(Source::Archive));
+        }
         let current = self.source.borrow().clone();
         if let Some(i) = sources.iter().position(|s| s.as_ref() == Some(&current)) {
             self.sidebar.select_row(self.sidebar.row_at_index(i as i32).as_ref());
@@ -680,6 +883,14 @@ impl Window {
         if changed {
             self.search_bar.set_search_mode(false);
         }
+        if source == Source::Home {
+            self.close_note();
+            self.content.set_visible_child_name("home");
+            // Closing may have renamed the note.
+            self.refresh();
+            return;
+        }
+        self.content.set_visible_child_name("notes");
         self.rebuild_list();
         if let Source::Page(path) = source {
             self.open_note(&path, false);
@@ -706,6 +917,14 @@ impl Window {
         let mut subtitle = String::new();
 
         let notes: Option<Vec<Note>> = match &source {
+            Source::Home => {
+                title = "Home".into();
+                Some(Vec::new())
+            }
+            Source::Archive => {
+                title = "Archive".into();
+                Some(s.archived.clone())
+            }
             Source::Quick => {
                 title = "Quick Notes".into();
                 Some(s.quick.clone())
@@ -740,6 +959,16 @@ impl Window {
                 };
                 for item in items {
                     let (row, action) = self.tree_row(&item);
+                    match &action {
+                        RowAction::Open(path) => self.add_note_menu(&row, path),
+                        RowAction::Enter(path) => {
+                            let (w, p) = (self.clone(), path.clone());
+                            home::on_menu(&row, move |at, x, y| w.show_folder_menu(&p, &at, x, y));
+                            let (w, p) = (self.clone(), path.clone());
+                            home::droppable(&row, "note", move |note| w.move_later(note, p.clone()));
+                        }
+                        RowAction::None => {}
+                    }
                     self.list.append(&row);
                     actions.push(action);
                 }
@@ -748,7 +977,9 @@ impl Window {
         };
         if let Some(notes) = notes {
             for note in notes.iter().filter(|n| query.is_empty() || folder_tree::matches(n, n.file_name(), &query)) {
-                self.list.append(&note_row(note, None, 0));
+                let row = note_row(note, None, 0);
+                self.add_note_menu(&row, &note.path);
+                self.list.append(&row);
                 actions.push(RowAction::Open(note.path.clone()));
             }
         }
@@ -761,12 +992,25 @@ impl Window {
             actions.push(RowAction::None);
         }
         drop(lib);
+        let page = match &source {
+            Source::Page(p) | Source::Folder(p) => self.prefs.borrow().accent(p),
+            _ => Default::default(),
+        };
+        set_accent(&self.list_title, page);
         self.list_title.set_title(&title);
         self.list_title.set_subtitle(&subtitle);
         self.list_page.set_title(&title);
         *self.list_actions.borrow_mut() = actions;
         self.select_open_in_list();
         self.rebuilding.set(false);
+    }
+
+    fn add_note_menu(self: &Rc<Self>, row: &gtk::ListBoxRow, path: &str) {
+        let (w, p) = (self.clone(), path.to_string());
+        home::on_menu(row, move |at, x, y| {
+            w.show_menu(&w.note_menu(&p), &at, x, y);
+        });
+        home::draggable(row, "note", path);
     }
 
     /// The breadcrumb above a folder inside a page folder: one button per folder from the page down.
@@ -867,7 +1111,7 @@ impl Window {
         Some(store.as_ref()?.file(&open.as_ref()?.path))
     }
 
-    fn open_note(self: &Rc<Self>, path: &str, fresh: bool) {
+    pub(crate) fn open_note(self: &Rc<Self>, path: &str, fresh: bool) {
         if self.open.borrow().as_ref().is_some_and(|o| o.path == path) {
             self.inner.set_show_content(true);
             return;
@@ -906,22 +1150,35 @@ impl Window {
     }
 
     /// Saves what is pending and gives the note the name its title asks for. A new note closed
-    /// without any change is dropped again.
-    fn close_note(self: &Rc<Self>) {
+    /// without any change is dropped again. Returns where the note is now, if there is one.
+    pub(crate) fn close_note(self: &Rc<Self>) -> Option<String> {
         if self.open.borrow().is_some() && !self.source_toggle.is_active() {
             self.editor.finish();
         }
         self.save_now();
-        let Some(open) = self.open.borrow_mut().take() else { return };
-        let Some(store) = self.store.borrow().clone() else { return };
+        let open = self.open.borrow_mut().take()?;
+        let store = self.store()?;
         let text = store.read(&open.path).unwrap_or_default();
-        let result: io::Result<()> = if open.fresh && text == note_text::NEW_NOTE_TEXT {
-            store.discard_new(&open.path)
+        let result: io::Result<Option<String>> = if open.fresh && text == note_text::NEW_NOTE_TEXT {
+            store.discard_new(&open.path).map(|_| None)
         } else {
-            store.rename_to_title(&open.path, open.fresh).map(|_| ())
+            store.rename_to_title(&open.path, open.fresh).map(|new| new.or(Some(open.path.clone())))
         };
-        if let Err(e) = result {
-            self.toast(&format!("Couldn't tidy up the note's name: {e}"));
+        let path = match result {
+            Ok(path) => path,
+            Err(e) => {
+                self.toast(&format!("Couldn't tidy up the note's name: {e}"));
+                Some(open.path.clone())
+            }
+        };
+        if let Some(new) = path.as_ref().filter(|p| **p != open.path && open.path.starts_with(PAGES_DIR)) {
+            // A page keeps its colour and place under its new name, and stays selected.
+            if paths::parent(&open.path) == PAGES_DIR {
+                let _ = PagePrefs::update(&store, |p| p.renamed(&open.path, Some(new)));
+            }
+            if self.source() == Source::Page(open.path.clone()) {
+                *self.source.borrow_mut() = Source::Page(new.clone());
+            }
         }
         self.show_note_widgets(false);
         self.loading.set(true);
@@ -929,6 +1186,7 @@ impl Window {
         self.loading.set(false);
         self.editor.clear();
         self.list.unselect_all();
+        path
     }
 
     fn show_note_widgets(&self, visible: bool) {
@@ -1201,7 +1459,7 @@ impl Window {
     /// The folder a new note goes into: the one on screen.
     fn new_note_folder(&self) -> String {
         match &*self.source.borrow() {
-            Source::Quick => String::new(),
+            Source::Home | Source::Quick | Source::Archive => String::new(),
             Source::AllTagged | Source::Untagged => TAGS_DIR.into(),
             Source::Tag(t) => format!("{TAGS_DIR}/{t}"),
             Source::Page(_) => PAGES_DIR.into(),
@@ -1216,46 +1474,19 @@ impl Window {
         let now = chrono::Local::now().naive_local();
         match store.create(&folder, None, note_text::NEW_NOTE_TEXT, now) {
             Ok(path) => {
-                if matches!(*self.source.borrow(), Source::Page(_)) {
-                    self.select_source(Source::Quick);
-                }
                 self.refresh();
+                let source = self.source();
+                if matches!(source, Source::Home | Source::Archive) {
+                    self.set_source(Source::Quick);
+                }
                 self.open_note(&path, true);
+                // Only now: selecting a page opens its note, and not as a new one.
+                if let Source::Page(_) = source {
+                    self.set_source(Source::Page(path));
+                }
             }
             Err(e) => self.toast(&format!("Couldn't create the note: {e}")),
         }
-    }
-
-    fn delete_note(self: &Rc<Self>) {
-        let Some(path) = self.open.borrow().as_ref().map(|o| o.path.clone()) else { return };
-        let dialog = adw::AlertDialog::new(
-            Some("Move Note to Trash?"),
-            Some(
-                "The note and the pictures only it uses go to the trash. The Nextcloud client then removes them from the server too.",
-            ),
-        );
-        dialog.add_responses(&[("cancel", "Cancel"), ("delete", "Move to Trash")]);
-        dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-        dialog.set_default_response(Some("cancel"));
-        let w = self.clone();
-        dialog.connect_response(None, move |_, response| {
-            if response != "delete" {
-                return;
-            }
-            w.save_now();
-            w.open.borrow_mut().take();
-            w.show_note_widgets(false);
-            let Some(store) = w.store.borrow().clone() else { return };
-            match store.delete(&path) {
-                Ok(()) => w.toast("Moved to the trash"),
-                Err(e) => w.toast(&format!("Couldn't delete: {e}")),
-            }
-            if matches!(*w.source.borrow(), Source::Page(_)) {
-                *w.source.borrow_mut() = Source::Quick;
-            }
-            w.refresh();
-        });
-        dialog.present(Some(&self.window));
     }
 
     // ---- Updates ------------------------------------------------------------------------------
@@ -1334,7 +1565,7 @@ impl Window {
         self.window.close();
     }
 
-    fn toast(&self, text: &str) {
+    pub(crate) fn toast(&self, text: &str) {
         self.toasts.add_toast(adw::Toast::new(text));
     }
 }
@@ -1439,7 +1670,7 @@ fn count_text(notes: usize, folders: usize) -> String {
 }
 
 /// Today's changes by time, older ones by date.
-fn format_time(millis: i64) -> String {
+pub(crate) fn format_time(millis: i64) -> String {
     let Ok(t) = glib::DateTime::from_unix_local(millis / 1000) else { return String::new() };
     let Ok(now) = glib::DateTime::now_local() else { return String::new() };
     let fmt = if t.ymd() == now.ymd() {

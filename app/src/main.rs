@@ -2,8 +2,11 @@
 //! desktop client keeps in sync, laid out like the Android app (quick notes, pages, tags).
 
 mod editor;
+mod home;
 mod live;
+mod manage;
 mod settings;
+mod tiles;
 mod update;
 mod window;
 
@@ -25,6 +28,16 @@ text.md-td { padding: 6px 12px; border-top: 1px solid alpha(currentColor, 0.1); 
 .sidebar-heading { margin: 12px 6px 2px 6px; }
 .crumbs { padding: 0 6px; }
 .source-editor { font-size: 1.0em; }
+.home-column { padding: 18px 20px 40px 20px; }
+.home-stacked > .home-column:first-child { padding-bottom: 0; }
+.quick-panel { background: alpha(currentColor, 0.05); border-radius: 16px; padding: 10px; }
+.tile { padding: 12px 14px; border-radius: 12px; font-weight: normal; background-color: @card_bg_color; box-shadow: 0 0 0 1px alpha(currentColor, 0.06), 0 1px 3px alpha(black, 0.08); }
+.tile:hover { background-color: mix(@card_bg_color, currentColor, 0.05); }
+.tile-text { font-size: 0.92em; }
+.tile-add { background-color: transparent; }
+.tag-pill { border-radius: 999px; padding: 3px 14px; min-height: 26px; font-weight: normal; }
+.tag-pill:checked { background: alpha(@accent_bg_color, 0.25); }
+.swatch { min-width: 26px; min-height: 26px; padding: 0; border-radius: 999px; color: @window_bg_color; }
 .find-bar { padding: 6px 12px; }
 "#;
 
@@ -38,6 +51,17 @@ fn main() -> gtk::glib::ExitCode {
             &provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        // The accents of pages, in the tones of the present style.
+        let accents = gtk::CssProvider::new();
+        let style = adw::StyleManager::default();
+        accents.load_from_string(&tiles::accent_css(style.is_dark()));
+        gtk::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("a display"),
+            &accents,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        style.connect_dark_notify(move |s| accents.load_from_string(&tiles::accent_css(s.is_dark())));
+        app.set_accels_for_action("win.home", &["<Alt>Home"]);
         app.set_accels_for_action("win.new-note", &["<Control>n"]);
         app.set_accels_for_action("win.find", &["<Control>f"]);
         app.set_accels_for_action("win.search-notes", &["<Control><Shift>f"]);

@@ -228,6 +228,15 @@ impl Editor {
         true
     }
 
+    /// Puts the cursor in the note, at its end if asked to.
+    pub fn focus(&self, at_end: bool) {
+        self.view.grab_focus();
+        if at_end {
+            let end = self.view.text().len();
+            self.view.select(end, end);
+        }
+    }
+
     /// Whether the cursor is in the note (or its find bar).
     pub fn is_active(&self) -> bool {
         let focus = self.widget.root().and_then(|r| r.focus());
